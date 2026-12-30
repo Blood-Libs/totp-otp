@@ -1,0 +1,273 @@
+/// Recovery / backup codes: canonical `XXXX-XXXX` normalization, deterministic formatting from
+/// caller-provided entropy bytes, constant-time SHA-256 hash verification (single and batch),
+/// and multi-code batch parsing.
+namespace totp_otp
+
+/// Canonical recovery code length in characters (`XXXX-XXXX` = 9 bytes).
+pub const RECOVERY_CODE_FORMATTED_LEN: u64 = 9u64
+
+/// Number of significant alphanumeric characters in a standard recovery code (`XXXX-XXXX`).
+pub const RECOVERY_CODE_RAW_LEN: u64 = 8u64
+
+/// Unambiguous 32-character Crockford/recovery alphabet (`2-9`, `A-H`, `J-N`, `P-Z`, omitting `0, 1, I, O`).
+priv const RECOVERY_ALPHA: [u8; 32] = [
+    50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8,
+    74u8, 75u8, 76u8, 77u8, 78u8, 80u8, 81u8, 82u8,
+    83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8,
+]
+
+/// Normalizes a recovery code (`raw`) into canonical `"XXXX-XXXX"` uppercase ASCII inside `out[0..9]`
+/// without heap allocation, returning `9`.
+///
+/// Strips ASCII whitespace (` `, `\t`, `\r`, `\n`) and hyphens (`-`), uppercases ASCII `a..=z`,
+/// requires every remaining byte to be ASCII alphanumeric (`0..=9` or `A..=Z`), and requires
+/// exactly 8 alphanumeric characters.
+pub fn normalize_recovery_code_into(raw: [u8], mut out: [u8]) -> u64 fails { OtpError } {
+    if out.len() < RECOVERY_CODE_FORMATTED_LEN {
+        fail .BufferTooSmall { needed: RECOVERY_CODE_FORMATTED_LEN, provided: out.len() }
+    }
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    let chars: [u8; 8] = [0u8; 8]
+    let count: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = raw[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 45u8 {
+            // Ignorable separator
+        } else {
+            let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+            let is_alnum: bool = (up >= 48u8 && up <= 57u8) || (up >= 65u8 && up <= 90u8)
+            if !is_alnum {
+                std.mem.volatile_zero(mut chars)
+                fail .InvalidRecoveryCode { at: i }
+            }
+            if count >= RECOVERY_CODE_RAW_LEN {
+                std.mem.volatile_zero(mut chars)
+                fail .InvalidRecoveryCode { at: i }
+            }
+            chars[count] = up
+            count += 1u64
+        }
+    }
+    if count != RECOVERY_CODE_RAW_LEN {
+        std.mem.volatile_zero(mut chars)
+        fail .InvalidRecoveryCode { at: n }
+    }
+    out[0u64] = chars[0u64]
+    out[1u64] = chars[1u64]
+    out[2u64] = chars[2u64]
+    out[3u64] = chars[3u64]
+    out[4u64] = 45u8 // '-'
+    out[5u64] = chars[4u64]
+    out[6u64] = chars[5u64]
+    out[7u64] = chars[6u64]
+    out[8u64] = chars[7u64]
+    std.mem.volatile_zero(mut chars)
+    RECOVERY_CODE_FORMATTED_LEN
+}
+
+/// Zero-allocation validator checking whether `raw` is a valid recovery code (normalizable to `XXXX-XXXX`).
+pub fn is_valid_recovery_code(raw: str) -> bool {
+    let buf: [u8; 9] = [0u8; 9]
+    let ok: bool = match try normalize_recovery_code_into(raw, mut buf) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.mem.volatile_zero(mut buf)
+    ok
+}
+
+/// Normalizes and formats `raw` into canonical uppercase `"XXXX-XXXX"` form.
+pub fn normalize_recovery_code(raw: str) -> str fails { OtpError } {
+    let buf: [u8; 9] = [0u8; 9]
+    let n: u64 = normalize_recovery_code_into(raw, mut buf)?
+    let out: str = std.text.from_utf8_slice(buf[0u64..n]) catch {
+        std.Malformed { at } => {
+            std.mem.volatile_zero(mut buf)
+            fail .InvalidRecoveryCode { at }
+        },
+    }
+    std.mem.volatile_zero(mut buf)
+    out
+}
+
+/// Deterministically formats a canonical `"XXXX-XXXX"` recovery code from `entropy` (requires `>= 5` bytes,
+/// i.e. 40 bits mapped to 8 unambiguous 5-bit characters). Pure & RNG-free: callers supply CSPRNG bytes.
+pub fn format_recovery_code_from_bytes(entropy: [u8]) -> str fails { OtpError } {
+    if entropy.len() < 5u64 {
+        fail .SecretTooShort { bits: entropy.len() * 8u64, min_bits: 40u64 }
+    }
+    let b0: u8 = entropy[0u64]
+    let b1: u8 = entropy[1u64]
+    let b2: u8 = entropy[2u64]
+    let b3: u8 = entropy[3u64]
+    let b4: u8 = entropy[4u64]
+    let buf: [u8; 9] = [
+        RECOVERY_ALPHA[(b0 >> 3u8).to_u64()],
+        RECOVERY_ALPHA[(((b0 & 7u8) << 2u8) | (b1 >> 6u8)).to_u64()],
+        RECOVERY_ALPHA[((b1 >> 1u8) & 31u8).to_u64()],
+        RECOVERY_ALPHA[(((b1 & 1u8) << 4u8) | (b2 >> 4u8)).to_u64()],
+        45u8,
+        RECOVERY_ALPHA[(((b2 & 15u8) << 1u8) | (b3 >> 7u8)).to_u64()],
+        RECOVERY_ALPHA[((b3 >> 2u8) & 31u8).to_u64()],
+        RECOVERY_ALPHA[(((b3 & 3u8) << 3u8) | (b4 >> 5u8)).to_u64()],
+        RECOVERY_ALPHA[(b4 & 31u8).to_u64()],
+    ]
+    let out: str = std.text.from_utf8_slice(buf[0u64..9u64]) catch {
+        std.Malformed { at } => {
+            std.mem.volatile_zero(mut buf)
+            fail .InvalidRecoveryCode { at }
+        },
+    }
+    std.mem.volatile_zero(mut buf)
+    out
+}
+
+/// Computes the SHA-256 digest of `code` after canonical `"XXXX-XXXX"` normalization,
+/// using zero heap allocations and wiping temporary stack buffers before return.
+pub fn hash_recovery_code(code: str) -> [u8; 32] fails { OtpError } {
+    let norm: [u8; 9] = [0u8; 9]
+    let _ = normalize_recovery_code_into(code, mut norm)?
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(norm, mut digest)
+    std.mem.volatile_zero(mut norm)
+    digest
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 hash of `code` after canonical normalization.
+pub fn hash_recovery_code_hex(code: str) -> str fails { OtpError } {
+    let digest: [u8; 32] = hash_recovery_code(code)?
+    let hex: str = std.enc.hex_32(digest)
+    std.mem.volatile_zero(mut digest)
+    hex
+}
+
+/// Verifies `code` against an expected SHA-256 `expected_hash` in constant time with zero heap
+/// allocations, wiping both the normalized code and computed digest from the stack.
+pub fn verify_recovery_code_hash(code: str, expected_hash: [u8; 32]) -> bool {
+    let norm: [u8; 9] = [0u8; 9]
+    let norm_res: Result<u64, OtpError> = try normalize_recovery_code_into(code, mut norm)
+    if norm_res.is_err() {
+        std.mem.volatile_zero(mut norm)
+        return false
+    }
+    let computed: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(norm, mut computed)
+    let ok: bool = std.crypto.ct_eq_fixed(computed, expected_hash)
+    std.mem.volatile_zero(mut norm)
+    std.mem.volatile_zero(mut computed)
+    ok
+}
+
+/// Verifies `code` against a 64-character hexadecimal SHA-256 digest in constant time
+/// with zero heap allocations.
+pub fn verify_recovery_code_hash_hex(code: str, expected_hex: str) -> bool {
+    if expected_hex.len() != 64u64 {
+        return false
+    }
+    let expected: [u8; 32] = [0u8; 32]
+    let dec_res: Result<u64, std.Malformed> = try std.enc.hex_decode(expected_hex, mut expected)
+    if dec_res.is_err() {
+        std.mem.volatile_zero(mut expected)
+        return false
+    }
+    let ok: bool = verify_recovery_code_hash(code, expected)
+    std.mem.volatile_zero(mut expected)
+    ok
+}
+
+/// Verifies `code` against every SHA-256 hash in `hashes` in constant time without short-circuiting,
+/// returning `.Some(index)` of the first matching entry (so the caller can mark that recovery code
+/// as consumed) or `.None`.
+pub fn verify_recovery_code_in_batch(code: str, hashes: [[u8; 32]]) -> Option<u64> {
+    let norm: [u8; 9] = [0u8; 9]
+    let norm_res: Result<u64, OtpError> = try normalize_recovery_code_into(code, mut norm)
+    if norm_res.is_err() {
+        std.mem.volatile_zero(mut norm)
+        return .None
+    }
+    let computed: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(norm, mut computed)
+    std.mem.volatile_zero(mut norm)
+
+    let found: u64 = 0u64.black_box()
+    let matched_idx: u64 = 0u64
+    for i: u64 in 0u64..hashes.len() {
+        let eq_bit: u64 = ct_eq_bytes_bit(computed, hashes[i])
+        let first: u64 = eq_bit & (1u64 ^ found)
+        matched_idx = std.crypto.ct_select_u64(first, i, matched_idx)
+        found = found | eq_bit
+    }
+    std.mem.volatile_zero(mut computed)
+    if found == 1u64 { .Some(matched_idx) } else { .None }
+}
+
+/// Checks whether `b` is a batch delimiter (`\n`, `\r`, `,`, or `;`).
+@inline
+priv fn is_batch_sep(b: u8) -> bool {
+    b == 10u8 || b == 13u8 || b == 44u8 || b == 59u8
+}
+
+/// Parses a batch of recovery codes separated by newlines, commas, or semicolons into canonical
+/// `"XXXX-XXXX"` strings. Skips empty/whitespace-only entries; fails if any non-empty token is
+/// malformed or if no codes are found.
+pub fn parse_recovery_code_batch(text: str) -> Vec<str> fails { OtpError } {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && is_batch_sep(raw[pos]) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let start: u64 = pos
+        while pos < n && !is_batch_sep(raw[pos]) {
+            pos += 1u64
+        }
+        let seg_end: u64 = pos
+        let s: u64 = start
+        while s < seg_end && (raw[s] == 32u8 || raw[s] == 9u8) {
+            s += 1u64
+        }
+        let e: u64 = seg_end
+        while e > s && (raw[e - 1u64] == 32u8 || raw[e - 1u64] == 9u8) {
+            e -= 1u64
+        }
+        if e > s {
+            let norm: str = normalize_recovery_code(text[s..e]) catch {
+                OtpError.InvalidRecoveryCode { at } => fail .InvalidRecoveryCode { at: s + at },
+                OtpError.Empty => fail .InvalidRecoveryCode { at: s },
+                _ => fail .InvalidRecoveryCode { at: s },
+            }
+            out.push(norm)
+        }
+    }
+    if out.is_empty() {
+        fail .Empty
+    }
+    out
+}
+
+/// Formats a slice of recovery codes as newline-separated canonical `"XXXX-XXXX"` strings.
+pub fn format_recovery_code_batch(codes: [str]) -> str fails { OtpError } {
+    if codes.len() == 0u64 {
+        fail .Empty
+    }
+    let out: str = ""
+    for i: u64 in 0u64..codes.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(normalize_recovery_code(codes[i])?)
+    }
+    out
+}

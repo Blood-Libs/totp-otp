@@ -1,0 +1,273 @@
+/// Tests for `otpauth://` Key URI parsing/formatting (RFC 3986 percent-encoding, issuer checks,
+/// TOTP/HOTP/Steam parity with `constantoine/totp-rs`) and Google Authenticator
+/// `otpauth-migration://offline?data=...` native Protobuf batch codec.
+namespace totp_otp
+
+test "otpauth:// formatting parity with constantoine/totp-rs (SHA1, SHA256, SHA512, Steam, HOTP)" {
+    let sec: Secret = Secret.from_bytes_strict("TestSecretSuperSecret")?
+
+    let t_no_iss: Totp = Totp.new(.Sha1, 6u8, 1u16, 30u64, sec.clone(), .None, "constantoine@github.com")?
+    assert t_no_iss.to_otpauth_uri()? == "otpauth://totp/constantoine%40github.com?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ"
+
+    let t_sha1: Totp = Totp.new(.Sha1, 6u8, 1u16, 30u64, sec.clone(), .Some("Github"), "constantoine@github.com")?
+    assert t_sha1.to_otpauth_uri()? == "otpauth://totp/Github:constantoine%40github.com?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&issuer=Github"
+
+    let t_sha256: Totp = Totp.new(.Sha256, 6u8, 1u16, 30u64, sec.clone(), .Some("Github"), "constantoine@github.com")?
+    assert t_sha256.to_otpauth_uri()? == "otpauth://totp/Github:constantoine%40github.com?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&algorithm=SHA256&issuer=Github"
+
+    let t_sha512: Totp = Totp.new(.Sha512, 6u8, 1u16, 30u64, sec.clone(), .Some("Github"), "constantoine@github.com")?
+    assert t_sha512.to_otpauth_uri()? == "otpauth://totp/Github:constantoine%40github.com?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&algorithm=SHA512&issuer=Github"
+
+    let sg: SteamGuard = SteamGuard.new(sec.clone(), 1u16, "constantoine")?
+    assert sg.to_otpauth_uri()? == "otpauth://steam/Steam:constantoine?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&digits=5&algorithm=SHA1&issuer=Steam"
+
+    let hotp: Hotp = Hotp.new(sec.clone(), 8u8, .Sha256, 42u64)?
+    let hotp_uri: str = hotp.to_otpauth_uri(.Some("Acme Corp"), "bob+ops@acme.io")?
+    assert hotp_uri == "otpauth://hotp/Acme%20Corp:bob%2Bops%40acme.io?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&digits=8&algorithm=SHA256&issuer=Acme%20Corp&counter=42"
+    let hotp_parsed: OtpAuthUri = parse_otpauth_uri(hotp_uri)?
+    assert hotp_parsed.otp_type == .Hotp
+    assert hotp_parsed.issuer == .Some("Acme Corp")
+    assert hotp_parsed.account_name == "bob+ops@acme.io"
+    assert hotp_parsed.digits == 8u8
+    assert hotp_parsed.algorithm == .Sha256
+    assert hotp_parsed.counter == .Some(42u64)
+    assert hotp_parsed.to_otpauth_uri()? == hotp_uri
+
+    // Missing account name fails to build URI
+    let t_empty: Totp = Totp.new(.Sha1, 6u8, 1u16, 30u64, sec.clone(), .None, "")?
+    assert (try t_empty.to_otpauth_uri()).err() == .Some(.MissingAccountName)
+}
+
+test "otpauth:// parsing: spaces, +, %20, %2B, %3A, double-decode prevention, UTF-8, unknown params" {
+    let sec_b32: str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ"
+    let expected_sec: Secret = Secret.from_base32(sec_b32)?
+
+    // Percent-encoded separator `%3A`
+    let u_enc_sep: OtpAuthUri = parse_otpauth_uri("otpauth://totp/Github%3Aconstantoine?issuer=Github&secret=${sec_b32}&digits=6&algorithm=SHA1")?
+    assert u_enc_sep.issuer == .Some("Github")
+    assert u_enc_sep.account_name == "constantoine"
+    assert u_enc_sep.secret == expected_sec
+
+    // Double-decode regression from totp-rs: `user%252Fadmin` must decode once to `user%2Fadmin`
+    let u_pct: OtpAuthUri = parse_otpauth_uri("otpauth://totp/Github:user%252Fadmin?secret=${sec_b32}&issuer=Github")?
+    assert u_pct.account_name == "user%2Fadmin"
+    assert u_pct.issuer == .Some("Github")
+    let rt_pct: OtpAuthUri = parse_otpauth_uri(u_pct.to_otpauth_uri()?)?
+    assert rt_pct == u_pct
+
+    // Spaces (`%20` in path, `+` in query) and literal `+` in email (`alice+2fa@example.com`)
+    let u_spaces: OtpAuthUri = parse_otpauth_uri("otpauth://totp/My%20Bank%20Inc:alice+2fa@example.com?secret=${sec_b32}&issuer=My+Bank+Inc&digits=7&period=60&algorithm=SHA256&foo=bar")?
+    assert u_spaces.issuer == .Some("My Bank Inc")
+    assert u_spaces.account_name == "alice+2fa@example.com"
+    assert u_spaces.digits == 7u8
+    assert u_spaces.period == .Some(60u64)
+    assert u_spaces.algorithm == .Sha256
+    assert parse_otpauth_uri(u_spaces.to_otpauth_uri()?)? == u_spaces
+
+    // Leading `&` in query string (totp-rs `from_url_no_issuer`)
+    let u_amp: OtpAuthUri = parse_otpauth_uri("otpauth://totp/test?&secret=${sec_b32}&digits=8&period=60&algorithm=SHA512")?
+    assert u_amp.issuer == .None
+    assert u_amp.account_name == "test"
+    assert u_amp.digits == 8u8
+    assert u_amp.period == .Some(60u64)
+    assert u_amp.algorithm == .Sha512
+
+    // UTF-8 issuer and account name roundtrip
+    let u_utf8: OtpAuthUri = OtpAuthUri {
+        otp_type: .Totp,
+        issuer: .Some("Café São Paulo"),
+        account_name: "usuário+teste@domínio.br",
+        secret: expected_sec.clone(),
+        algorithm: .Sha256,
+        digits: 6u8,
+        period: .Some(30u64),
+        counter: .None,
+    }
+    let enc_utf8: str = u_utf8.to_otpauth_uri()?
+    assert parse_otpauth_uri(enc_utf8)? == u_utf8
+
+    // Steam URI parsing (host=steam authoritative over algorithm=SHA1)
+    let u_steam: OtpAuthUri = parse_otpauth_uri("otpauth://steam/username?secret=${sec_b32}&algorithm=SHA1")?
+    assert u_steam.otp_type == .Steam
+    assert u_steam.digits == 5u8
+    assert u_steam.issuer == .Some("Steam")
+    let sg_from_totp: SteamGuard = SteamGuard.from_otpauth_uri("otpauth://totp/Steam:username?secret=${sec_b32}&issuer=Steam")?
+    assert sg_from_totp.account_name == "username"
+    assert sg_from_totp.secret == expected_sec
+}
+
+test "otpauth:// negative error cases: issuer mismatch, missing secret/counter, bad scheme/host/algo" {
+    let sec_b32: str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ"
+
+    // Issuer mismatch (exact and case-sensitive)
+    assert (try parse_otpauth_uri("otpauth://totp/GitHub:test?issuer=Gitlab&secret=${sec_b32}")).err() == .Some(.IssuerMismatch)
+    assert (try parse_otpauth_uri("otpauth://totp/Github:test?issuer=GitHub&secret=${sec_b32}")).err() == .Some(.IssuerMismatch)
+
+    // Missing secret & missing HOTP counter
+    assert (try parse_otpauth_uri("otpauth://totp/GitHub:test")).err() == .Some(.MissingSecret)
+    assert (try parse_otpauth_uri("otpauth://hotp/GitHub:test?secret=${sec_b32}")).err() == .Some(.MissingCounter)
+
+    // Extra colon in account name
+    assert (try parse_otpauth_uri("otpauth://totp/GitHub:test:?secret=${sec_b32}")).err() == .Some(.InvalidAccountName)
+
+    // Hostless / bad scheme / bad host / unsupported algorithm / invalid period / bad encoding
+    assert (try parse_otpauth_uri("otpauth:totp?secret=${sec_b32}")).err() == .Some(.InvalidUriHost)
+    assert (try parse_otpauth_uri("otpauth:/totp")).err() == .Some(.InvalidUriHost)
+    assert (try parse_otpauth_uri("otpauth://unknown/user?secret=${sec_b32}")).err() == .Some(.InvalidUriHost)
+    assert (try parse_otpauth_uri("https://totp/user?secret=${sec_b32}")).err() == .Some(.InvalidUriScheme)
+    assert (try parse_otpauth_uri("otpauth://totp/user?secret=${sec_b32}&algorithm=MD5")).err() == .Some(.InvalidAlgorithm)
+    assert (try parse_otpauth_uri("otpauth://totp/user?secret=${sec_b32}&period=0")).err() == .Some(.InvalidStepZero)
+    assert (try parse_otpauth_uri("otpauth://totp/user?secret=${sec_b32}&digits=9")).err() == .Some(.InvalidDigits { digits: 9u8 })
+    assert (try parse_otpauth_uri("otpauth://totp/bad%ZZuser?secret=${sec_b32}")).is_err()
+
+    // Strict Totp.from_otpauth_uri rejects HOTP URI and short (<128-bit) secrets
+    assert (try Totp.from_otpauth_uri("otpauth://hotp/user?secret=${sec_b32}&counter=1")).err() == .Some(.InvalidUriHost)
+    assert (try Totp.from_otpauth_uri("otpauth://totp/user?secret=JBSWY3DPEHPK3PXP")).err() == .Some(.SecretTooShort { bits: 80u64, min_bits: 128u64 })
+    let unchecked_t: Totp = Totp.from_otpauth_uri_unchecked("otpauth://totp/user?secret=JBSWY3DPEHPK3PXP")?
+    assert unchecked_t.secret.bit_len() == 80u64
+}
+
+test "Google Authenticator otpauth-migration:// real multi-account TOTP + HOTP & classic vectors" {
+    // Verified multi-account vector:
+    //   [0] TOTP SHA1 6-digit, secret="12345678901234567890", name="GitHub:alice@example.com", issuer="GitHub"
+    //   [1] HOTP SHA256 8-digit, secret="TestSecretSuperSecret", name="LegacyBank:bob", issuer="LegacyBank", counter=42
+    //   version=1, batch_size=1, batch_index=0, batch_id=-123456789 (10-byte negative int32 varint)
+    let multi_uri: str = "otpauth-migration://offline?data=Cj4KFDEyMzQ1Njc4OTAxMjM0NTY3ODkwEhhHaXRIdWI6YWxpY2VAZXhhbXBsZS5jb20aBkdpdEh1YiABKAEwAgo7ChVUZXN0U2VjcmV0U3VwZXJTZWNyZXQSDkxlZ2FjeUJhbms6Ym9iGgpMZWdhY3lCYW5rIAIoAjABOCoQARgBKOvlkMX%2F%2F%2F%2F%2F%2FwE%3D"
+    let payload: MigrationPayload = parse_migration_uri(multi_uri)?
+
+    assert payload.version == 1i32
+    assert payload.batch_size == 1i32
+    assert payload.batch_index == 0i32
+    assert payload.batch_id == -123456789i32
+    assert payload.otp_parameters.len() == 2u64
+
+    let p0: view OtpParameters = payload.otp_parameters[0u64]
+    assert p0.secret == Secret.from_bytes("12345678901234567890")
+    assert p0.name == "GitHub:alice@example.com"
+    assert p0.issuer == "GitHub"
+    assert p0.algorithm == .Sha1
+    assert p0.digits == .Six
+    assert p0.otp_type == .Totp
+    assert p0.counter == 0i64
+
+    let p1: view OtpParameters = payload.otp_parameters[1u64]
+    assert p1.secret == Secret.from_bytes("TestSecretSuperSecret")
+    assert p1.name == "LegacyBank:bob"
+    assert p1.issuer == "LegacyBank"
+    assert p1.algorithm == .Sha256
+    assert p1.digits == .Eight
+    assert p1.otp_type == .Hotp
+    assert p1.counter == 42i64
+
+    // Canonical re-encoding matches byte-for-byte
+    assert encode_migration_uri(payload) == multi_uri
+
+    // Convert batch to standard otpauth:// URIs and verify OTP generation
+    let uris: Vec<OtpAuthUri> = payload.to_otpauth_uris()?
+    assert uris.len() == 2u64
+    assert uris[0u64].otp_type == .Totp
+    assert uris[0u64].issuer == .Some("GitHub")
+    assert uris[0u64].account_name == "alice@example.com"
+    assert uris[1u64].otp_type == .Hotp
+    assert uris[1u64].issuer == .Some("LegacyBank")
+    assert uris[1u64].account_name == "bob"
+    assert uris[1u64].counter == .Some(42u64)
+
+    // Classic Google Authenticator sample vector (raw bytes "Hello!\xde\xad\xbe\xef" -> JBSWY3DPEHPK3PXP)
+    let classic_uri: str = "otpauth-migration://offline?data=CjUKCkhlbGxvId6tvu8SGEV4YW1wbGU6YWxpY2VAZ29vZ2xlLmNvbRoHRXhhbXBsZSABKAEwAhABGAEosdH51gM%3D"
+    let classic: MigrationPayload = parse_migration_uri(classic_uri)?
+    assert classic.version == 1i32
+    assert classic.batch_size == 1i32
+    assert classic.batch_id == 987654321i32
+    assert classic.otp_parameters.len() == 1u64
+    assert classic.otp_parameters[0u64].secret.to_base32() == "JBSWY3DPEHPK3PXP"
+    assert classic.otp_parameters[0u64].name == "Example:alice@google.com"
+    assert classic.otp_parameters[0u64].issuer == "Example"
+    assert encode_migration_uri(classic) == classic_uri
+
+    // Conversion OtpAuthUri -> OtpParameters -> OtpAuthUri
+    let back_p: OtpParameters = OtpParameters.from_otpauth_uri(uris[1u64])?
+    assert back_p == payload.otp_parameters[1u64]
+}
+
+test "Google Authenticator migration: unknown protobuf fields, base64 variants, and negative errors" {
+    // Construct valid payload with trailing unknown protobuf fields (varint, 64-bit, len-delim, 32-bit)
+    let base_payload: MigrationPayload = MigrationPayload {
+        otp_parameters: Vec.new<OtpParameters>(),
+        version: 1i32,
+        batch_size: 2i32,
+        batch_index: 1i32,
+        batch_id: 77i32,
+    }
+    let raw: Vec<u8> = encode_migration_protobuf(base_payload)
+    // Append unknown field #99 wire type 0 (varint 150 -> 0x96 0x01): tag = (99 << 3) | 0 = 792 = 0x98 0x06
+    raw.push(0x98u8)
+    raw.push(0x06u8)
+    raw.push(0x96u8)
+    raw.push(0x01u8)
+    // Append unknown field #100 wire type 5 (32-bit): tag = (100 << 3) | 5 = 805 = 0xa5 0x06
+    raw.push(0xa5u8)
+    raw.push(0x06u8)
+    raw.push(1u8)
+    raw.push(2u8)
+    raw.push(3u8)
+    raw.push(4u8)
+    // Append unknown field #101 wire type 1 (64-bit): tag = (101 << 3) | 1 = 809 = 0xa9 0x06
+    raw.push(0xa9u8)
+    raw.push(0x06u8)
+    for k: u64 in 0u64..8u64 {
+        raw.push(k.to_u8())
+    }
+    let decoded_fwd: MigrationPayload = decode_migration_protobuf(raw)?
+    assert decoded_fwd == base_payload
+
+    // Unpadded URL-safe Base64 in migration URI also decodes cleanly
+    let b64_url: str = std.enc.base64_str(raw, .UrlNoPad)
+    let parsed_url: MigrationPayload = parse_migration_uri("otpauth-migration://offline?data=${b64_url}")?
+    assert parsed_url == base_payload
+
+    // Error paths
+    assert (try parse_migration_uri("")).err() == .Some(.Empty)
+    assert (try parse_migration_uri("otpauth://offline?data=AA==")).err() == .Some(.InvalidUriScheme)
+    assert (try parse_migration_uri("otpauth-migration://online?data=AA==")).err() == .Some(.InvalidUriHost)
+    assert (try parse_migration_uri("otpauth-migration://offline")).err() == .Some(.MissingMigrationData)
+    assert (try parse_migration_uri("otpauth-migration://offline?foo=bar")).err() == .Some(.MissingMigrationData)
+    assert (try parse_migration_uri("otpauth-migration://offline?data=***invalid***")).is_err()
+    // Truncated varint
+    assert (try decode_migration_protobuf([0x80u8, 0x80u8])).is_err()
+    // 11-byte overlong varint
+    assert (try decode_migration_protobuf([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8])).is_err()
+    // Field number 0 invalid
+    assert (try decode_migration_protobuf([0x00u8])).is_err()
+    // Invalid wire type 3 / 6
+    assert (try decode_migration_protobuf([0x0bu8])).is_err()
+    assert (try decode_migration_protobuf([0x0eu8])).is_err()
+    // Truncated length-delimited field
+    assert (try decode_migration_protobuf([0x0au8, 0x10u8, 0x01u8])).is_err()
+
+    // Issuer only in query vs issuer only in path, plus literal `%2B` (`+`) in issuer
+    let sec_b32: str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ"
+    let q_only: OtpAuthUri = parse_otpauth_uri("otpauth://totp/alice?secret=${sec_b32}&issuer=A%2BB")?
+    assert q_only.issuer == .Some("A+B")
+    assert q_only.account_name == "alice"
+    assert parse_otpauth_uri(q_only.to_otpauth_uri()?)? == q_only
+
+    let p_only: OtpAuthUri = parse_otpauth_uri("otpauth://totp/A+B:alice?secret=${sec_b32}")?
+    assert p_only.issuer == .Some("A+B")
+    assert p_only.to_otpauth_uri()? == q_only.to_otpauth_uri()?
+
+    // Migration conversion rejections: MD5 algorithm & 7-digit URI
+    let md5_param: OtpParameters = OtpParameters {
+        secret: Secret.from_bytes("12345678901234567890"),
+        name: "alice",
+        issuer: "Legacy",
+        algorithm: .Md5,
+        digits: .Six,
+        otp_type: .Totp,
+        counter: 0i64,
+    }
+    assert (try md5_param.to_otpauth_uri()).err() == .Some(.InvalidAlgorithm)
+
+    let d7_uri: OtpAuthUri = parse_otpauth_uri("otpauth://totp/alice?secret=${sec_b32}&digits=7")?
+    assert (try OtpParameters.from_otpauth_uri(d7_uri)).err() == .Some(.InvalidDigits { digits: 7u8 })
+}

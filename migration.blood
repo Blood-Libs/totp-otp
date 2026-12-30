@@ -1,0 +1,633 @@
+/// Google Authenticator `otpauth-migration://offline?data=...` codec with a native
+/// zero-dependency Protobuf (proto3) wire-format encoder and decoder.
+///
+/// Implements the `MigrationPayload` / `OtpParameters` protobuf schema exported by Google
+/// Authenticator QR codes, enabling lossless multi-account batch import/export in pure Blood
+/// (including freestanding `wasm32-unknown-unknown` in the browser).
+namespace totp_otp
+
+/// Algorithm discriminant in Google Authenticator's `MigrationPayload.Algorithm` protobuf enum.
+@derive(Copy, Eq, Show)
+pub enum MigrationAlgorithm {
+    /// `0` — Unspecified (treated as SHA-1 by Google Authenticator).
+    Unspecified,
+    /// `1` — HMAC-SHA-1.
+    Sha1,
+    /// `2` — HMAC-SHA-256.
+    Sha256,
+    /// `3` — HMAC-SHA-512.
+    Sha512,
+    /// `4` — HMAC-MD5 (present in the Google Authenticator schema; rejected when converting to RFC TOTP/HOTP).
+    Md5,
+}
+
+/// Digit count discriminant in Google Authenticator's `MigrationPayload.DigitCount` protobuf enum.
+@derive(Copy, Eq, Show)
+pub enum MigrationDigits {
+    /// `0` — Unspecified (treated as 6 digits by Google Authenticator).
+    Unspecified,
+    /// `1` — 6 digits.
+    Six,
+    /// `2` — 8 digits.
+    Eight,
+}
+
+/// OTP type discriminant in Google Authenticator's `MigrationPayload.OtpType` protobuf enum.
+@derive(Copy, Eq, Show)
+pub enum MigrationOtpType {
+    /// `0` — Unspecified (treated as TOTP by Google Authenticator).
+    Unspecified,
+    /// `1` — Counter-based HOTP.
+    Hotp,
+    /// `2` — Time-based TOTP.
+    Totp,
+}
+
+/// Single account entry inside a Google Authenticator `MigrationPayload`.
+@derive(Eq, Show)
+pub struct OtpParameters {
+    /// Field 1 (`bytes`): raw shared secret bytes.
+    pub secret: Secret
+    /// Field 2 (`string`): account label/name (may include `"Issuer:account"` in exports).
+    pub name: str
+    /// Field 3 (`string`): issuer name.
+    pub issuer: str
+    /// Field 4 (`enum Algorithm`): digest algorithm.
+    pub algorithm: MigrationAlgorithm
+    /// Field 5 (`enum DigitCount`): 6 or 8 digits.
+    pub digits: MigrationDigits
+    /// Field 6 (`enum OtpType`): HOTP or TOTP.
+    pub otp_type: MigrationOtpType
+    /// Field 7 (`int64`): HOTP counter (0 for TOTP).
+    pub counter: i64
+}
+
+/// Batch payload exported by Google Authenticator (`otpauth-migration://offline?data=...`).
+@derive(Eq, Show)
+pub struct MigrationPayload {
+    /// Field 1 (`repeated OtpParameters`): exported OTP accounts.
+    pub otp_parameters: Vec<OtpParameters>
+    /// Field 2 (`int32`): schema version (typically `1`).
+    pub version: i32
+    /// Field 3 (`int32`): total number of QR batches in this export (typically `1`).
+    pub batch_size: i32
+    /// Field 4 (`int32`): zero-based index of this batch.
+    pub batch_index: i32
+    /// Field 5 (`int32`): signed batch identifier shared across multi-QR exports.
+    pub batch_id: i32
+}
+
+// --- Native Protobuf Wire-Format Primitives ---
+
+/// Appends an unsigned 64-bit base-128 varint to `out`.
+priv fn pb_push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Appends a signed 32-bit proto3 `int32` value (sign-extended to 64-bit two's complement varint).
+priv fn pb_push_i32(mut out: std.bytes.Bytes, value: i32) {
+    pb_push_varint(mut out, value.to_i64().to_u64())
+}
+
+/// Appends a signed 64-bit proto3 `int64` value (64-bit two's complement varint).
+priv fn pb_push_i64(mut out: std.bytes.Bytes, value: i64) {
+    pb_push_varint(mut out, value.to_u64())
+}
+
+/// Appends a protobuf tag `(field_number << 3) | wire_type`.
+@inline
+priv fn pb_push_tag(mut out: std.bytes.Bytes, field_num: u64, wire_type: u64) {
+    pb_push_varint(mut out, (field_num << 3u64) | wire_type)
+}
+
+/// Appends a length-delimited byte slice field (wire type 2).
+priv fn pb_push_bytes_field(mut out: std.bytes.Bytes, field_num: u64, data: [u8]) {
+    pb_push_tag(mut out, field_num, 2u64)
+    pb_push_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Reads a base-128 varint (up to 10 bytes / 64 bits) from `data` at `pos`, advancing `pos`.
+priv fn pb_read_varint(data: [u8], mut pos: u64) -> u64 fails { OtpError } {
+    let start: u64 = pos
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let n: u64 = data.len()
+
+    while true {
+        if pos >= n {
+            fail .InvalidProtobuf { at: pos }
+        }
+        let b: u8 = data[pos]
+        pos += 1u64
+        if shift == 63u64 {
+            // 10th byte: continuation bit must be 0 and only bit 0 is valid in 64-bit varints
+            if (b & 0x80u8) != 0u8 || (b & 0x7eu8) != 0u8 {
+                fail .InvalidProtobuf { at: start }
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return result
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    result
+}
+
+/// Reads a length-delimited slice `(slice_start, slice_end)` from `data` at `pos`, advancing `pos`.
+priv fn pb_read_len_delim(data: [u8], mut pos: u64) -> (u64, u64) fails { OtpError } {
+    let len_pos: u64 = pos
+    let len: u64 = pb_read_varint(data, mut pos)?
+    if data.len() - pos < len {
+        fail .InvalidProtobuf { at: len_pos }
+    }
+    let s: u64 = pos
+    pos = pos + len
+    (s, pos)
+}
+
+/// Skips an unknown protobuf field according to `wire_type` for forward compatibility.
+priv fn pb_skip_field(data: [u8], wire_type: u64, mut pos: u64) fails { OtpError } {
+    match wire_type {
+        0u64 => {
+            let _ = pb_read_varint(data, mut pos)?
+        },
+        1u64 => {
+            if data.len() - pos < 8u64 {
+                fail .InvalidProtobuf { at: pos }
+            }
+            pos += 8u64
+        },
+        2u64 => {
+            let _ = pb_read_len_delim(data, mut pos)?
+        },
+        5u64 => {
+            if data.len() - pos < 4u64 {
+                fail .InvalidProtobuf { at: pos }
+            }
+            pos += 4u64
+        },
+        _ => fail .InvalidProtobuf { at: pos },
+    }
+}
+
+priv fn migration_alg_to_u64(alg: MigrationAlgorithm) -> u64 {
+    match alg {
+        .Unspecified => 0u64,
+        .Sha1 => 1u64,
+        .Sha256 => 2u64,
+        .Sha512 => 3u64,
+        .Md5 => 4u64,
+    }
+}
+
+priv fn migration_alg_from_u64(raw: u64) -> MigrationAlgorithm fails { OtpError } {
+    match raw {
+        0u64 => .Unspecified,
+        1u64 => .Sha1,
+        2u64 => .Sha256,
+        3u64 => .Sha512,
+        4u64 => .Md5,
+        _ => fail .UnsupportedMigrationAlgorithm { raw },
+    }
+}
+
+priv fn migration_digits_to_u64(d: MigrationDigits) -> u64 {
+    match d {
+        .Unspecified => 0u64,
+        .Six => 1u64,
+        .Eight => 2u64,
+    }
+}
+
+priv fn migration_digits_from_u64(raw: u64) -> MigrationDigits fails { OtpError } {
+    match raw {
+        0u64 => .Unspecified,
+        1u64 => .Six,
+        2u64 => .Eight,
+        _ => fail .InvalidDigits { digits: if raw > 255u64 { 255u8 } else { raw.to_u8() } },
+    }
+}
+
+priv fn migration_type_to_u64(t: MigrationOtpType) -> u64 {
+    match t {
+        .Unspecified => 0u64,
+        .Hotp => 1u64,
+        .Totp => 2u64,
+    }
+}
+
+priv fn migration_type_from_u64(raw: u64) -> MigrationOtpType fails { OtpError } {
+    match raw {
+        0u64 => .Unspecified,
+        1u64 => .Hotp,
+        2u64 => .Totp,
+        _ => fail .UnsupportedMigrationOtpType { raw },
+    }
+}
+
+/// Encodes a single `OtpParameters` protobuf message into `out`.
+priv fn encode_otp_parameters_pb(p: OtpParameters, mut out: std.bytes.Bytes) {
+    let sec: [u8] = p.secret.as_bytes()
+    if sec.len() > 0u64 {
+        pb_push_bytes_field(mut out, 1u64, sec)
+    }
+    if p.name.len() > 0u64 {
+        let name_bytes: [u8] = p.name
+        pb_push_bytes_field(mut out, 2u64, name_bytes)
+    }
+    if p.issuer.len() > 0u64 {
+        let iss_bytes: [u8] = p.issuer
+        pb_push_bytes_field(mut out, 3u64, iss_bytes)
+    }
+    let alg_v: u64 = migration_alg_to_u64(p.algorithm)
+    if alg_v != 0u64 {
+        pb_push_tag(mut out, 4u64, 0u64)
+        pb_push_varint(mut out, alg_v)
+    }
+    let dig_v: u64 = migration_digits_to_u64(p.digits)
+    if dig_v != 0u64 {
+        pb_push_tag(mut out, 5u64, 0u64)
+        pb_push_varint(mut out, dig_v)
+    }
+    let typ_v: u64 = migration_type_to_u64(p.otp_type)
+    if typ_v != 0u64 {
+        pb_push_tag(mut out, 6u64, 0u64)
+        pb_push_varint(mut out, typ_v)
+    }
+    if p.counter != 0i64 {
+        pb_push_tag(mut out, 7u64, 0u64)
+        pb_push_i64(mut out, p.counter)
+    }
+}
+
+/// Decodes a single `OtpParameters` protobuf message from `data`.
+priv fn decode_otp_parameters_pb(data: [u8]) -> OtpParameters fails { OtpError } {
+    let secret_bytes: Vec<u8> = Vec.new<u8>()
+    let name: str = ""
+    let issuer: str = ""
+    let algorithm: MigrationAlgorithm = .Unspecified
+    let digits: MigrationDigits = .Unspecified
+    let otp_type: MigrationOtpType = .Unspecified
+    let counter: i64 = 0i64
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let tag_pos: u64 = pos
+        let tag: u64 = pb_read_varint(data, mut pos)?
+        let field_num: u64 = tag >> 3u64
+        let wire_type: u64 = tag & 7u64
+        if field_num == 0u64 {
+            fail .InvalidProtobuf { at: tag_pos }
+        }
+        if field_num == 1u64 {
+            if wire_type != 2u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let (s, e) = pb_read_len_delim(data, mut pos)?
+            secret_bytes.clear()
+            for i: u64 in s..e {
+                secret_bytes.push(data[i])
+            }
+        } else if field_num == 2u64 {
+            if wire_type != 2u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let (s, e) = pb_read_len_delim(data, mut pos)?
+            name = std.text.from_utf8_slice(data[s..e]) catch {
+                std.Malformed { at } => fail .InvalidProtobuf { at: s + at },
+            }
+        } else if field_num == 3u64 {
+            if wire_type != 2u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let (s, e) = pb_read_len_delim(data, mut pos)?
+            issuer = std.text.from_utf8_slice(data[s..e]) catch {
+                std.Malformed { at } => fail .InvalidProtobuf { at: s + at },
+            }
+        } else if field_num == 4u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let v: u64 = pb_read_varint(data, mut pos)?
+            algorithm = migration_alg_from_u64(v)?
+        } else if field_num == 5u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let v: u64 = pb_read_varint(data, mut pos)?
+            digits = migration_digits_from_u64(v)?
+        } else if field_num == 6u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let v: u64 = pb_read_varint(data, mut pos)?
+            otp_type = migration_type_from_u64(v)?
+        } else if field_num == 7u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let v: u64 = pb_read_varint(data, mut pos)?
+            counter = v.to_i64()
+        } else {
+            pb_skip_field(data, wire_type, mut pos)?
+        }
+    }
+
+    OtpParameters {
+        secret: Secret.from_vec(move secret_bytes),
+        name,
+        issuer,
+        algorithm,
+        digits,
+        otp_type,
+        counter,
+    }
+}
+
+/// Encodes a `MigrationPayload` into canonical Protobuf wire bytes.
+pub fn encode_migration_protobuf(payload: MigrationPayload) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sub: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in payload.otp_parameters {
+        sub.clear()
+        encode_otp_parameters_pb(p, mut sub)
+        pb_push_bytes_field(mut out, 1u64, sub.view_of())
+    }
+    if payload.version != 0i32 {
+        pb_push_tag(mut out, 2u64, 0u64)
+        pb_push_i32(mut out, payload.version)
+    }
+    if payload.batch_size != 0i32 {
+        pb_push_tag(mut out, 3u64, 0u64)
+        pb_push_i32(mut out, payload.batch_size)
+    }
+    if payload.batch_index != 0i32 {
+        pb_push_tag(mut out, 4u64, 0u64)
+        pb_push_i32(mut out, payload.batch_index)
+    }
+    if payload.batch_id != 0i32 {
+        pb_push_tag(mut out, 5u64, 0u64)
+        pb_push_i32(mut out, payload.batch_id)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes Protobuf wire bytes into a `MigrationPayload`.
+pub fn decode_migration_protobuf(data: [u8]) -> MigrationPayload fails { OtpError } {
+    let otp_parameters: Vec<OtpParameters> = Vec.new<OtpParameters>()
+    let version: i32 = 0i32
+    let batch_size: i32 = 0i32
+    let batch_index: i32 = 0i32
+    let batch_id: i32 = 0i32
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let tag_pos: u64 = pos
+        let tag: u64 = pb_read_varint(data, mut pos)?
+        let field_num: u64 = tag >> 3u64
+        let wire_type: u64 = tag & 7u64
+        if field_num == 0u64 {
+            fail .InvalidProtobuf { at: tag_pos }
+        }
+        if field_num == 1u64 {
+            if wire_type != 2u64 { fail .InvalidProtobuf { at: tag_pos } }
+            let (s, e) = pb_read_len_delim(data, mut pos)?
+            let item: OtpParameters = decode_otp_parameters_pb(data[s..e])?
+            otp_parameters.push(move item)
+        } else if field_num == 2u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            version = pb_read_varint(data, mut pos)?.to_i32()
+        } else if field_num == 3u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            batch_size = pb_read_varint(data, mut pos)?.to_i32()
+        } else if field_num == 4u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            batch_index = pb_read_varint(data, mut pos)?.to_i32()
+        } else if field_num == 5u64 {
+            if wire_type != 0u64 { fail .InvalidProtobuf { at: tag_pos } }
+            batch_id = pb_read_varint(data, mut pos)?.to_i32()
+        } else {
+            pb_skip_field(data, wire_type, mut pos)?
+        }
+    }
+
+    MigrationPayload {
+        otp_parameters,
+        version,
+        batch_size,
+        batch_index,
+        batch_id,
+    }
+}
+
+/// Decodes a Base64 string (standard or URL-safe, padded or unpadded) for migration payloads.
+priv fn decode_migration_base64(b64: str) -> Vec<u8> fails { OtpError } {
+    let raw: [u8] = b64
+    if raw.len() == 0u64 {
+        fail .Empty
+    }
+    let has_url_chars: bool = false
+    let has_pad: bool = false
+    for b: u8 in raw {
+        if b == 45u8 || b == 95u8 {
+            has_url_chars = true
+        } else if b == 61u8 {
+            has_pad = true
+        }
+    }
+    let alpha: std.enc.Base64 = if has_url_chars {
+        if has_pad { .Url } else { .UrlNoPad }
+    } else if has_pad {
+        .Standard
+    } else {
+        .StandardNoPad
+    }
+    std.enc.base64_decode_vec(raw, alpha) catch {
+        std.Malformed { at } => fail .InvalidBase64 { at },
+    }
+}
+
+/// Encodes `payload` into a Google Authenticator `otpauth-migration://offline?data=...` URI
+/// (Protobuf -> RFC 4648 Base64 Standard -> RFC 3986 percent-encoding).
+pub fn encode_migration_uri(payload: MigrationPayload) -> str {
+    let proto_bytes: Vec<u8> = encode_migration_protobuf(payload)
+    let b64: str = std.enc.base64_str(proto_bytes, .Standard)
+    let out: str = "otpauth-migration://offline?data="
+    std.enc.push_percent(mut out, b64, .Component)
+    out
+}
+
+/// Parses a Google Authenticator `otpauth-migration://offline?data=...` URI into a `MigrationPayload`.
+pub fn parse_migration_uri(uri: str) -> MigrationPayload fails { OtpError } {
+    let raw: [u8] = uri
+    let total_len: u64 = raw.len()
+    if total_len == 0u64 {
+        fail .Empty
+    }
+    let end: u64 = find_byte_in(raw, 0u64, total_len, 35u8)
+    let colon: u64 = find_byte_in(raw, 0u64, end, 58u8)
+    if colon == end || !eq_ascii_ignore_case(raw[0u64..colon], "otpauth-migration") {
+        fail .InvalidUriScheme
+    }
+    if colon + 3u64 > end || raw[colon + 1u64] != 47u8 || raw[colon + 2u64] != 47u8 {
+        fail .InvalidUriHost
+    }
+    let host_start: u64 = colon + 3u64
+    let slash: u64 = find_byte_in(raw, host_start, end, 47u8)
+    let qmark: u64 = find_byte_in(raw, host_start, end, 63u8)
+    let host_end: u64 = std.num.min(slash, qmark)
+    if host_end <= host_start || !eq_ascii_ignore_case(raw[host_start..host_end], "offline") {
+        fail .InvalidUriHost
+    }
+    if qmark >= end {
+        fail .MissingMigrationData
+    }
+
+    let data_b64_opt: Option<str> = .None
+    let pos: u64 = qmark + 1u64
+    while pos < end {
+        let amp: u64 = find_byte_in(raw, pos, end, 38u8)
+        if amp > pos {
+            let eq: u64 = find_byte_in(raw, pos, amp, 61u8)
+            let key_raw: view str = uri[pos..eq]
+            let val_start: u64 = if eq < amp { eq + 1u64 } else { amp }
+            let val_raw: view str = uri[val_start..amp]
+            let key: str = uri_percent_decode_path(key_raw, pos)?
+            if key == "data" {
+                // Keep literal `+` intact in Base64 payloads while decoding `%2B`, `%2F`, `%3D`.
+                let decoded_b64: str = uri_percent_decode_path(val_raw, val_start)?
+                data_b64_opt = .Some(decoded_b64)
+            }
+        }
+        pos = if amp < end { amp + 1u64 } else { end }
+    }
+
+    let .Some(b64) = data_b64_opt else { fail .MissingMigrationData }
+    let proto_bytes: Vec<u8> = decode_migration_base64(b64)?
+    decode_migration_protobuf(proto_bytes)?
+}
+
+/// Converts a single migration `OtpParameters` entry into an `OtpAuthUri`.
+///
+/// Maps `Unspecified` algorithm -> `Sha1`, `Unspecified` digits -> `6`, and `Unspecified` type -> `Totp`,
+/// matching Google Authenticator behavior. Splits `"Issuer:account"` in `p.name` if `p.name` carries
+/// a colon prefix matching `p.issuer` (or populates `issuer` if `p.issuer` is empty).
+pub fn OtpParameters.to_otpauth_uri(p: OtpParameters) -> OtpAuthUri fails { OtpError } {
+    if p.secret.is_empty() {
+        fail .MissingSecret
+    }
+    let algorithm: Algorithm = match p.algorithm {
+        .Unspecified | .Sha1 => .Sha1,
+        .Sha256 => .Sha256,
+        .Sha512 => .Sha512,
+        .Md5 => fail .InvalidAlgorithm,
+    }
+    let digits: u8 = match p.digits {
+        .Unspecified | .Six => 6u8,
+        .Eight => 8u8,
+    }
+    let otp_type: OtpType = match p.otp_type {
+        .Unspecified | .Totp => .Totp,
+        .Hotp => .Hotp,
+    }
+    let raw_name: [u8] = p.name
+    let colon: u64 = find_byte_in(raw_name, 0u64, raw_name.len(), 58u8)
+    let issuer: Option<str> = if !p.issuer.is_empty() { .Some(p.issuer.clone()) } else { .None }
+    let account_name: str = if colon < raw_name.len() {
+        let prefix: str = p.name[0u64..colon].clone()
+        let rest: str = p.name[colon + 1u64..raw_name.len()].clone()
+        if issuer is .None {
+            issuer = .Some(prefix)
+        }
+        rest
+    } else {
+        p.name.clone()
+    }
+    if account_name.is_empty() {
+        fail .MissingAccountName
+    }
+    if contains_colon(account_name) {
+        fail .InvalidAccountName
+    }
+    if issuer is .Some(iss) {
+        if contains_colon(iss) {
+            fail .InvalidIssuer
+        }
+    }
+    match otp_type {
+        .Hotp => {
+            if p.counter < 0i64 {
+                fail .InvalidParameter { at: 0u64 }
+            }
+            OtpAuthUri {
+                otp_type: .Hotp,
+                issuer,
+                account_name,
+                secret: p.secret.clone(),
+                algorithm,
+                digits,
+                period: .None,
+                counter: .Some(p.counter.to_u64()),
+            }
+        },
+        _ => {
+            OtpAuthUri {
+                otp_type: .Totp,
+                issuer,
+                account_name,
+                secret: p.secret.clone(),
+                algorithm,
+                digits,
+                period: .Some(30u64),
+                counter: .None,
+            }
+        },
+    }
+}
+
+/// Converts an `OtpAuthUri` (`Totp` or `Hotp`, 6 or 8 digits) into a Google Authenticator `OtpParameters` entry.
+pub fn OtpParameters.from_otpauth_uri(u: OtpAuthUri) -> OtpParameters fails { OtpError } {
+    let otp_type: MigrationOtpType = match u.otp_type {
+        .Totp => .Totp,
+        .Hotp => .Hotp,
+        .Steam => fail .UnsupportedMigrationOtpType { raw: 3u64 },
+    }
+    let digits: MigrationDigits = match u.digits {
+        6u8 => .Six,
+        8u8 => .Eight,
+        _ => fail .InvalidDigits { digits: u.digits },
+    }
+    let algorithm: MigrationAlgorithm = match u.algorithm {
+        .Sha1 => .Sha1,
+        .Sha256 => .Sha256,
+        .Sha512 => .Sha512,
+    }
+    let issuer: str = match u.issuer {
+        .Some(iss) => iss.clone(),
+        .None => "",
+    }
+    let name: str = if issuer.len() > 0u64 {
+        "${issuer}:${u.account_name}"
+    } else {
+        u.account_name.clone()
+    }
+    let counter: i64 = match otp_type {
+        .Hotp => (u.counter ?? 0u64).to_i64(),
+        _ => 0i64,
+    }
+    OtpParameters {
+        secret: u.secret.clone(),
+        name,
+        issuer,
+        algorithm,
+        digits,
+        otp_type,
+        counter,
+    }
+}
+
+/// Converts every account in a `MigrationPayload` to its individual `OtpAuthUri`.
+pub fn MigrationPayload.to_otpauth_uris(payload: MigrationPayload) -> Vec<OtpAuthUri> fails { OtpError } {
+    let out: Vec<OtpAuthUri> = Vec.with_capacity<OtpAuthUri>(payload.otp_parameters.len())
+    for p in payload.otp_parameters {
+        out.push(p.to_otpauth_uri()?)
+    }
+    out
+}

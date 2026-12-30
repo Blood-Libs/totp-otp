@@ -1,0 +1,94 @@
+/// Error types for RFC 4226 HOTP, RFC 6238 TOTP, RFC 4648 Base32 secrets, Steam Guard,
+/// `otpauth://` URIs, Google Authenticator `otpauth-migration://` Protobuf payloads,
+/// and recovery/backup codes.
+namespace totp_otp
+
+/// Errors returned while decoding secrets, validating parameters, generating or parsing URIs,
+/// decoding Google Authenticator migration batches, or verifying recovery codes.
+///
+/// Designed as a `Copy` value type carrying only scalar diagnostics so zero-allocation hot paths
+/// remain allocation-free even along failure branches.
+@derive(Copy, Eq, Show)
+pub enum OtpError {
+    /// Input string or byte buffer is empty where non-empty data is required.
+    Empty,
+    /// Invalid Base32 character, misplaced padding, or non-zero trailing bits at byte offset `at`.
+    InvalidBase32 { pub at: u64 },
+    /// Base32 input has an invalid unpadded quantum length (`len % 8` in `{1, 3, 6}`) or invalid padding count.
+    InvalidBase32Length { pub len: u64 },
+    /// Shared secret is shorter than the required minimum bit length (RFC 4226 §4 requires `>= 128` bits).
+    SecretTooShort { pub bits: u64, pub min_bits: u64 },
+    /// Digit count is out of the permitted range (`6..=8` strict RFC, `1..=9` unchecked, `5` for Steam).
+    InvalidDigits { pub digits: u8 },
+    /// Time step / period is zero.
+    InvalidStepZero,
+    /// Algorithm name or enum discriminant is unsupported.
+    InvalidAlgorithm,
+    /// URI scheme is not `otpauth` (or `otpauth-migration` for migration payloads).
+    InvalidUriScheme,
+    /// URI host is missing or unsupported (`totp`, `hotp`, `steam`, or `offline` for migration).
+    InvalidUriHost,
+    /// Malformed percent-encoding or non-UTF-8 decoded sequence at byte offset `at`.
+    InvalidUriEncoding { pub at: u64 },
+    /// Required `secret` parameter is missing from an `otpauth://` URI.
+    MissingSecret,
+    /// Required `counter` parameter is missing from an `otpauth://hotp/...` URI.
+    MissingCounter,
+    /// Account name is empty or missing when building or parsing an `otpauth://` URI.
+    MissingAccountName,
+    /// Account name contains the forbidden `:` separator character.
+    InvalidAccountName,
+    /// Issuer contains the forbidden `:` separator character.
+    InvalidIssuer,
+    /// Issuer in the URI label prefix does not match the `issuer` query parameter.
+    IssuerMismatch,
+    /// Malformed or out-of-range numeric URI parameter (`digits`, `period`, `counter`) at byte offset `at`.
+    InvalidParameter { pub at: u64 },
+    /// Required `data` query parameter is missing from an `otpauth-migration://offline` URI.
+    MissingMigrationData,
+    /// Malformed Base64 encoding in a migration `data` payload at byte offset `at`.
+    InvalidBase64 { pub at: u64 },
+    /// Malformed Protobuf wire syntax, truncated field, or invalid varint at byte offset `at`.
+    InvalidProtobuf { pub at: u64 },
+    /// Unsupported or incompatible OTP type in a migration payload.
+    UnsupportedMigrationOtpType { pub raw: u64 },
+    /// Unsupported or incompatible algorithm in a migration payload.
+    UnsupportedMigrationAlgorithm { pub raw: u64 },
+    /// Malformed recovery / backup code at byte offset `at`.
+    InvalidRecoveryCode { pub at: u64 },
+    /// Malformed hexadecimal encoding at byte offset `at`.
+    InvalidHex { pub at: u64 },
+    /// Caller-supplied output slice is smaller than the required byte count.
+    BufferTooSmall { pub needed: u64, pub provided: u64 },
+}
+
+/// Formats an `OtpError` into a human-readable diagnostic message.
+pub fn OtpError.format(e: OtpError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .InvalidBase32 { at } => "invalid RFC 4648 Base32 byte or trailing bits at offset ${at}",
+        .InvalidBase32Length { len } => "invalid RFC 4648 Base32 length: ${len}",
+        .SecretTooShort { bits, min_bits } => "shared secret too short: got ${bits} bits, minimum required is ${min_bits} bits",
+        .InvalidDigits { digits } => "invalid OTP digit count: ${digits}",
+        .InvalidStepZero => "TOTP time step / period must be greater than zero",
+        .InvalidAlgorithm => "unsupported HMAC algorithm (expected SHA1, SHA256, or SHA512)",
+        .InvalidUriScheme => "invalid URI scheme (expected otpauth:// or otpauth-migration://)",
+        .InvalidUriHost => "invalid or missing URI host",
+        .InvalidUriEncoding { at } => "invalid percent-encoding or UTF-8 in URI at offset ${at}",
+        .MissingSecret => "missing required secret parameter in otpauth URI",
+        .MissingCounter => "missing required counter parameter in otpauth://hotp URI",
+        .MissingAccountName => "account name is required and cannot be empty",
+        .InvalidAccountName => "account name cannot contain ':'",
+        .InvalidIssuer => "issuer cannot contain ':'",
+        .IssuerMismatch => "issuer in URI label does not match issuer query parameter",
+        .InvalidParameter { at } => "invalid numeric parameter in URI at offset ${at}",
+        .MissingMigrationData => "missing required data parameter in otpauth-migration URI",
+        .InvalidBase64 { at } => "invalid Base64 payload at offset ${at}",
+        .InvalidProtobuf { at } => "invalid Protobuf wire data at offset ${at}",
+        .UnsupportedMigrationOtpType { raw } => "unsupported migration OTP type value: ${raw}",
+        .UnsupportedMigrationAlgorithm { raw } => "unsupported migration algorithm value: ${raw}",
+        .InvalidRecoveryCode { at } => "invalid recovery code at offset ${at}",
+        .InvalidHex { at } => "invalid hexadecimal input at offset ${at}",
+        .BufferTooSmall { needed, provided } => "output buffer too small: needed ${needed} bytes, provided ${provided}",
+    }
+}

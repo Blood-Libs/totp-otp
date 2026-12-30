@@ -1,0 +1,128 @@
+# `totp_otp`
+
+Pure Blood `v0.0.26` implementation of **RFC 4226 HOTP**, **RFC 6238 TOTP**, **RFC 4648 Base32 secret codecs**, **Steam Guard TOTP**, **`otpauth://` Key URI parsing/formatting**, **Google Authenticator `otpauth-migration://` native Protobuf import/export**, and **SHA-256 recovery/backup codes**.
+
+- **Absolute purity (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std.crypto` & `std.enc` only).
+- **100% deterministic & freestanding `wasm32-unknown-unknown` compatible** — no OS clock, filesystem, network, or RNG I/O; every time-dependent TOTP call accepts an explicit `unix_time: u64`.
+- **Constant-time verification & DSE-proof zeroization** — `Totp.verify_at`, `Totp.verify_at_step`, `Hotp.verify`, `steam_verify_at`, and `verify_recovery_code_in_batch` scan the **entire** window without short-circuiting using branchless `black_box` + `std.crypto.ct_is_zero_u64` / `ct_select_u64`, and wipe temporary digests/buffers via `std.mem.volatile_zero` (`Secret.wipe` delegates to `std.crypto.Wipe`).
+- **Proven zero-allocation hot paths (`@budget(max_heap_allocs: 0)`)** — verified on `is_valid_base32_secret`, `is_valid_base32_secret_strict`, `base32_decode_into`, `base32_encode_into`, `hotp_u32_zero_alloc`, `totp_u32_zero_alloc`, `Totp.verify_at`, `Totp.verify_at_step`, `Hotp.verify`, `steam_generate_into`, `steam_verify_at`, `hash_recovery_code`, and `verify_recovery_code_hash`.
+- **Native Protobuf wire codec** — import and export multi-account Google Authenticator `otpauth-migration://offline?data=...` batches directly in Blood (including browser WASM32) with zero external protobuf crates.
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/totp-otp@v0.1.0
+```
+
+## Quick Examples
+
+### RFC 6238 TOTP & Replay Protection
+
+```blood
+let secret: totp_otp.Secret = totp_otp.Secret.from_base32_strict("KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ")?
+let totp: totp_otp.Totp = totp_otp.Totp.new(
+    .Sha1,
+    6u8,
+    1u16,
+    30u64,
+    move secret,
+    .Some("GitHub"),
+    "alice@example.com",
+)?
+
+let code: str = totp.generate_at(1700000000u64)?
+assert totp.verify_at(code, 1700000000u64)
+
+// Signed step delta (-skew..=+skew) or absolute step counter for RFC 6238 §5.2 replay protection
+assert totp.verify_at_step(code, 1700000030u64) == .Some(-1i64)
+let accepted_step: Option<u64> = totp.verify_at_counter(code, 1700000000u64)
+let ttl_secs: u64 = totp.ttl_at(1700000000u64)?
+```
+
+### RFC 4226 HOTP with Look-Ahead Resync
+
+```blood
+let secret: totp_otp.Secret = totp_otp.Secret.from_bytes_strict("12345678901234567890")?
+let hotp: totp_otp.Hotp = totp_otp.Hotp.default_with_secret(move secret)?
+
+assert hotp.generate(0u64)? == "755224"
+assert hotp.generate(3u64)? == "969429"
+// Constant-time scan over counter..=counter+look_ahead; returns next counter for resync
+assert hotp.verify("969429", 0u64, 5u64) == .Some(4u64)
+```
+
+### `otpauth://` URI & Steam Guard
+
+```blood
+let uri: totp_otp.OtpAuthUri = totp_otp.parse_otpauth_uri(
+    "otpauth://totp/Acme%20Corp:alice+2fa@acme.io?secret=KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ&algorithm=SHA256&digits=8&issuer=Acme+Corp&period=60"
+)?
+assert uri.issuer == .Some("Acme Corp")
+assert uri.account_name == "alice+2fa@acme.io"
+let canonical: str = uri.to_otpauth_uri()?
+assert totp_otp.parse_otpauth_uri(canonical)? == uri
+
+// Steam Guard 5-character TOTP
+let steam_code: str = totp_otp.steam_generate_at("12345678901234567890", 59u64)
+assert steam_code == "PV9M4"
+assert totp_otp.steam_verify_at("12345678901234567890", "PV9M4", 59u64, 1u16)
+```
+
+### Google Authenticator Batch Migration (`otpauth-migration://`)
+
+```blood
+let payload: totp_otp.MigrationPayload = totp_otp.parse_migration_uri(
+    "otpauth-migration://offline?data=CjUKCkhlbGxvId6tvu8SGEV4YW1wbGU6YWxpY2VAZ29vZ2xlLmNvbRoHRXhhbXBsZSABKAEwAhABGAEosdH51gM%3D"
+)?
+let accounts: Vec<totp_otp.OtpAuthUri> = payload.to_otpauth_uris()?
+assert accounts[0u64].secret.to_base32() == "JBSWY3DPEHPK3PXP"
+assert totp_otp.encode_migration_uri(payload) == "otpauth-migration://offline?data=CjUKCkhlbGxvId6tvu8SGEV4YW1wbGU6YWxpY2VAZ29vZ2xlLmNvbRoHRXhhbXBsZSABKAEwAhABGAEosdH51gM%3D"
+```
+
+### Recovery / Backup Codes (SHA-256 Constant-Time Verification)
+
+```blood
+let canonical: str = totp_otp.normalize_recovery_code("abcd 1234")?
+assert canonical == "ABCD-1234"
+let digest: [u8; 32] = totp_otp.hash_recovery_code(canonical)?
+assert totp_otp.verify_recovery_code_hash("ab-cd-12-34", digest)
+
+let batch: Vec<str> = totp_otp.parse_recovery_code_batch("abcd1234, efgh-5678\n9999 0000")?
+assert batch.len() == 3u64
+```
+
+## API Surface
+
+| Module | Key Types & Functions |
+|---|---|
+| `secret.blood` | `MIN_SECRET_BYTES_RFC`, `RECOMMENDED_SECRET_BYTES`, `Secret` (`.from_bytes`, `.from_bytes_strict`, `.from_bytes_min`, `.from_vec`, `.from_base32`, `.from_base32_strict`, `.from_base32_with`, `.from_hex`, `.as_bytes`, `.len`, `.bit_len`, `.to_base32`, `.to_base32_padded`, `.to_base32_grouped`, `.to_hex`, `.wipe`), `base32_encode`, `base32_encode_into` *(0-alloc)*, `base32_decode_strict`, `base32_decode_lenient`, `base32_decode_into` *(0-alloc)*, `is_valid_base32_secret` *(0-alloc)*, `is_valid_base32_secret_strict` *(0-alloc)*, `is_valid_base32_secret_bytes` *(0-alloc)* |
+| `otp.blood` | `Algorithm` (`Sha1`, `Sha256`, `Sha512`), `hotp_truncate_zero_alloc` *(0-alloc)*, `hotp_u32_zero_alloc` *(0-alloc)*, `totp_u32_zero_alloc` *(0-alloc)*, `hotp_code` *(0-alloc)*, `totp_code` *(0-alloc)*, `hotp_str`, `totp_str`, `format_otp_digits_into` *(0-alloc)*, `format_otp_digits`, `parse_otp_digits` *(0-alloc)*, `Hotp` (`.new`, `.new_unchecked`, `.default_with_secret`, `.generate`, `.generate_u32`, `.generate_current`, `.next`, `.verify` *(0-alloc, CT)*, `.verify_and_advance`), `Totp` (`.new`, `.new_unchecked`, `.sha1_default`, `.generate_at`, `.generate_u32_at`, `.verify_at` *(0-alloc, CT)*, `.verify_at_step` *(0-alloc, CT)*, `.verify_at_counter` *(0-alloc, CT)*, `.step_at`, `.next_step_at`, `.ttl_at`) |
+| `steam.blood` | `STEAM_ALPHABET`, `STEAM_STEP`, `STEAM_DIGITS`, `steam_generate_into` *(0-alloc)*, `steam_generate_counter_into` *(0-alloc)*, `steam_generate_at`, `steam_verify_at` *(0-alloc, CT)*, `steam_verify_at_step` *(0-alloc, CT)*, `SteamGuard` (`.new`, `.generate_at`, `.verify_at`, `.verify_at_step`, `.ttl_at`, `.next_step_at`, `.to_otpauth_uri`, `.from_otpauth_uri`) |
+| `uri.blood` | `OtpType` (`Totp`, `Hotp`, `Steam`), `OtpAuthUri` (`.to_otpauth_uri`), `parse_otpauth_uri`, `Totp.to_uri`, `Totp.to_otpauth_uri`, `Totp.from_otpauth_uri`, `Totp.from_otpauth_uri_unchecked`, `Hotp.to_uri`, `Hotp.to_otpauth_uri`, `Hotp.from_otpauth_uri` |
+| `migration.blood` | `MigrationAlgorithm`, `MigrationDigits`, `MigrationOtpType`, `OtpParameters` (`.to_otpauth_uri`, `.from_otpauth_uri`), `MigrationPayload` (`.to_otpauth_uris`), `encode_migration_protobuf`, `decode_migration_protobuf`, `encode_migration_uri`, `parse_migration_uri` |
+| `recovery.blood` | `RECOVERY_CODE_FORMATTED_LEN`, `RECOVERY_CODE_RAW_LEN`, `normalize_recovery_code_into` *(0-alloc)*, `normalize_recovery_code`, `is_valid_recovery_code` *(0-alloc)*, `format_recovery_code_from_bytes`, `hash_recovery_code` *(0-alloc)*, `hash_recovery_code_hex`, `verify_recovery_code_hash` *(0-alloc, CT)*, `verify_recovery_code_hash_hex` *(0-alloc, CT)*, `verify_recovery_code_in_batch` *(CT)*, `parse_recovery_code_batch`, `format_recovery_code_batch` |
+| `error.blood` | `OtpError` (`@derive(Copy, Eq, Show)` with `.format()`) |
+
+## Parity & Coverage vs Upstream (`constantoine/totp-rs`)
+
+| Feature / Specification | Upstream `totp-rs` | `totp_otp` (Blood) | Verification |
+|---|---|---|---|
+| **RFC 4226 HOTP** (SHA-1/256/512, dynamic truncation, resync look-ahead) | Partial (TOTP core only) | **Full** (`Hotp`, `hotp_code`, `hotp_str`, `hotp_u32_zero_alloc`, CT `verify`) | All 10 official Appendix D vectors + look-ahead + `u64.MAX` boundary + `@budget(max_heap_allocs: 0)` |
+| **RFC 6238 TOTP** (SHA-1/256/512, skew, step, TTL, replay step) | Full | **Full** (`Totp`, `totp_u32_zero_alloc`, CT full-window `verify_at`/`verify_at_step`/`verify_at_counter`) | All 18 official Appendix B vectors + `totp-rs` reference vectors + `std.Tape` skew property tests |
+| **RFC 4648 Base32 `Secret`** (strict/lenient, redacted `Show`, CT `Eq`, `wipe`) | Full (`alloc` / stack) | **Full** (+ strict §3.5 trailing bits, lenient spaces/hyphens, grouped export, hex, 0-alloc validators) | RFC 4648 §10 + `totp-rs` vectors + `std.Tape` round-trip + `@budget(max_heap_allocs: 0)` |
+| **Steam Guard TOTP** (5-char base-26 alphabet, skew, URI) | Full (feature `steam`) | **Full** (always available, CT full-window verification, 0-alloc stack path) | Independently verified Node.js/OpenSSL vectors + `totp-rs` URI parity + `std.Tape` tests |
+| **`otpauth://` Key URI** (TOTP, HOTP, Steam, RFC 3986, issuer check) | TOTP + Steam (feature `otpauth`) | **Full** (TOTP + HOTP + Steam, single-pass label split, lossless round-trip) | All `totp-rs` `url.rs` vectors & regressions (`user%252Fadmin`, `%3A`, mismatch) + UTF-8 + `std.Tape` |
+| **Google Authenticator `otpauth-migration://`** (native Protobuf) | Not in upstream | **Full** (native proto3 wire codec + Base64 + percent-encoding, multi-account TOTP+HOTP) | Verified multi-account & classic vectors (incl. negative `int32` 10-byte varint) + unknown fields + `std.Tape` |
+| **Recovery / Backup Codes** (`XXXX-XXXX`, SHA-256 CT verification, batch) | Not in upstream | **Full** (0-alloc normalization & hash verify, CT full-batch scan, deterministic entropy format) | Independent SHA-256 reference vector + batch parser + `std.Tape` + `@budget(max_heap_allocs: 0)` |
+| **OS Clock (`generate_current`) / CSPRNG (`Secret::generate`) / QR PNG** | Optional (`std` / `gen_secret` / `qr`) | **Intentionally omitted from pure core** (`caps: []`) | Callers pass explicit `unix_time: u64` and CSPRNG bytes for determinism & `wasm32` compatibility |
+
+## Known Limitations & Security Notes
+
+- **No OS Clock, RNG, or QR Image Encoding in Pure Core:** To preserve `caps: []`, deterministic testing, and freestanding `wasm32-unknown-unknown` compatibility, callers provide `unix_time: u64` from their host clock and secret/recovery entropy bytes from a CSPRNG (e.g. `std.sys.Random.bytes`). QR code rendering can be layered over `OtpAuthUri.to_otpauth_uri()` or `encode_migration_uri()`.
+- **Replay Protection Responsibility:** Per RFC 6238 §5.2, each TOTP code should only be accepted once. Use `Totp.verify_at_counter` or `Totp.verify_at_step` and persist the last accepted step number per user in your application store, rejecting any code whose matched step is `<= last_accepted_step`.
+- **SHA-1 Compatibility:** While `Sha256` and `Sha512` are fully supported per RFC 6238, several mobile authenticator apps silently ignore non-`SHA1` `algorithm` parameters in `otpauth://` URIs. Prefer `Algorithm.Sha1` when interoperating with unknown third-party authenticator apps.
+- **Unaudited Pre-Alpha Crypto:** Blood `std.crypto` is pre-alpha and unaudited; evaluate accordingly before production security deployments.
+
+## Credits & License
+
+Licensed under the **MIT License** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for upstream attribution (`constantoine/totp-rs`, commit `f1bccbb6c694236b8accb2f09dc0574c42f5df88`, MIT License, Copyright © 2020-2026 Cléo Rebert) and RFC references.

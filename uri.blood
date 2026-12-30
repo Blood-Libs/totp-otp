@@ -1,0 +1,512 @@
+/// `otpauth://` Key URI Format parser and canonical formatter (RFC 3986 percent-encoding).
+///
+/// Supports `otpauth://totp/...`, `otpauth://hotp/...`, and `otpauth://steam/...`,
+/// single-pass label splitting prior to percent-decoding (preventing double-decoding bugs),
+/// strict issuer consistency verification, and lossless canonical URI round-tripping.
+namespace totp_otp
+
+/// OTP scheme type represented by an `otpauth://` URI host.
+@derive(Copy, Eq, Show)
+pub enum OtpType {
+    /// Time-based OTP (`otpauth://totp/...`).
+    Totp,
+    /// Counter-based OTP (`otpauth://hotp/...`).
+    Hotp,
+    /// Steam Guard 5-char TOTP (`otpauth://steam/...`).
+    Steam,
+}
+
+/// Parsed representation of an `otpauth://` Key URI.
+@derive(Eq, Show)
+pub struct OtpAuthUri {
+    /// OTP type (`Totp`, `Hotp`, or `Steam`).
+    pub otp_type: OtpType
+    /// Optional issuer label/parameter (must match if present in both label prefix and query).
+    pub issuer: Option<str>
+    /// Account name (non-empty, must not contain `:`).
+    pub account_name: str
+    /// Shared secret decoded from the required `secret` Base32 query parameter.
+    pub secret: Secret
+    /// HMAC digest algorithm (default `Sha1`).
+    pub algorithm: Algorithm
+    /// Code length (`6`, `7`, or `8` for TOTP/HOTP; `5` for Steam).
+    pub digits: u8
+    /// TOTP/Steam period in seconds (`.Some(30)` default for TOTP/Steam; `.None` for HOTP).
+    pub period: Option<u64>
+    /// HOTP initial counter (`.Some(n)` required for HOTP; `.None` for TOTP/Steam).
+    pub counter: Option<u64>
+}
+
+/// Parses a strict non-empty unsigned ASCII decimal integer (`0..=u64.MAX`), rejecting signs or spaces.
+priv fn parse_strict_u64(s: str, err_at: u64) -> u64 fails { OtpError } {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        fail .InvalidParameter { at: err_at }
+    }
+    let acc: u64 = 0u64
+    for i: u64 in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidParameter { at: err_at + i }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidParameter { at: err_at + i }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Percent-encodes `s` with RFC 3986 unreserved characters only (`A-Za-z0-9-._~`).
+priv fn uri_percent_encode(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// Percent-decodes a URI path segment (`+` stays literal `+`, strict UTF-8 & `%XX` validation).
+priv fn uri_percent_decode_path(s: str, base_off: u64) -> str fails { OtpError } {
+    let out: str = ""
+    std.enc.push_percent_decode(mut out, s) catch {
+        std.Malformed { at } => fail .InvalidUriEncoding { at: base_off + at },
+    }
+    out
+}
+
+/// Percent-decodes a URI query key/value (`+` becomes space `' '`, `%2B` becomes `'+'`, strict UTF-8).
+priv fn uri_percent_decode_query(s: str, base_off: u64) -> str fails { OtpError } {
+    let out: str = ""
+    std.enc.push_percent_decode_form(mut out, s) catch {
+        std.Malformed { at } => fail .InvalidUriEncoding { at: base_off + at },
+    }
+    out
+}
+
+/// Splits a raw (still percent-encoded) label into `(Option<issuer_raw>, account_raw, account_rel_off)`
+/// at the first literal `:` or percent-encoded `%3A`/`%3a`.
+priv fn split_encoded_label(label: str) -> (Option<view str>, view str, u64) {
+    let raw: [u8] = label
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == 58u8 {
+            return (.Some(label[0u64..i]), label[i + 1u64..n], i + 1u64)
+        }
+        if raw[i] == 37u8 && i + 2u64 < n && raw[i + 1u64] == 51u8
+            && (raw[i + 2u64] == 65u8 || raw[i + 2u64] == 97u8)
+        {
+            return (.Some(label[0u64..i]), label[i + 3u64..n], i + 3u64)
+        }
+        i += 1u64
+    }
+    (.None, label[0u64..n], 0u64)
+}
+
+/// Finds the first occurrence of `needle` in `bytes[from..to]`, returning `to` if absent.
+@inline
+priv fn find_byte_in(bytes: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i: u64 = from
+    while i < to {
+        if bytes[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    to
+}
+
+/// Parses an `otpauth://` URI (`totp`, `hotp`, or `steam`) into a validated `OtpAuthUri`.
+///
+/// Validates:
+/// - `otpauth://` scheme (case-insensitive) and supported host (`totp`, `hotp`, `steam`)
+/// - single-pass RFC 3986 percent-decoding of `Issuer:account` or `account` (never double-decodes)
+/// - non-empty `account_name`, no `:` inside decoded `issuer` or `account_name`
+/// - required valid Base32 `secret` parameter
+/// - exact consistency when `issuer` appears in both label prefix and query parameter
+/// - valid `algorithm` (`SHA1`/`SHA256`/`SHA512`/`STEAM`), `digits` (`6..=8` or `5` for Steam),
+///   `period > 0` (TOTP), and required `counter` (HOTP)
+pub fn parse_otpauth_uri(uri: str) -> OtpAuthUri fails { OtpError } {
+    let raw: [u8] = uri
+    let total_len: u64 = raw.len()
+    if total_len == 0u64 {
+        fail .Empty
+    }
+    // Strip optional RFC 3986 fragment (`#...`)
+    let end: u64 = find_byte_in(raw, 0u64, total_len, 35u8)
+    // Locate scheme separator `:`
+    let colon: u64 = find_byte_in(raw, 0u64, end, 58u8)
+    if colon == end {
+        fail .InvalidUriScheme
+    }
+    if !eq_ascii_ignore_case(raw[0u64..colon], "otpauth") {
+        fail .InvalidUriScheme
+    }
+    // Must have authority `://` so hostless URIs like `otpauth:totp?...` fail with InvalidUriHost
+    if colon + 3u64 > end || raw[colon + 1u64] != 47u8 || raw[colon + 2u64] != 47u8 {
+        fail .InvalidUriHost
+    }
+    let host_start: u64 = colon + 3u64
+    let slash: u64 = find_byte_in(raw, host_start, end, 47u8)
+    let qmark: u64 = find_byte_in(raw, host_start, end, 63u8)
+    let host_end: u64 = std.num.min(slash, qmark)
+    if host_end <= host_start {
+        fail .InvalidUriHost
+    }
+    let host_bytes: [u8] = raw[host_start..host_end]
+    let otp_type: OtpType = if eq_ascii_ignore_case(host_bytes, "totp") {
+        .Totp
+    } else if eq_ascii_ignore_case(host_bytes, "hotp") {
+        .Hotp
+    } else if eq_ascii_ignore_case(host_bytes, "steam") {
+        .Steam
+    } else {
+        fail .InvalidUriHost
+    }
+
+    // Label path between `/` and `?`
+    let label_start: u64 = host_end
+    while label_start < qmark && raw[label_start] == 47u8 {
+        label_start += 1u64
+    }
+    let label_raw: view str = uri[label_start..qmark]
+    let (issuer_raw_opt, account_raw, account_rel_off) = split_encoded_label(label_raw)
+
+    let issuer: Option<str> = match issuer_raw_opt {
+        .Some(iss_raw) => {
+            let decoded_iss: str = uri_percent_decode_path(iss_raw, label_start)?
+            if contains_colon(decoded_iss) {
+                fail .InvalidIssuer
+            }
+            .Some(decoded_iss)
+        },
+        .None => .None,
+    }
+    let account_name: str = uri_percent_decode_path(account_raw, label_start + account_rel_off)?
+    if account_name.is_empty() {
+        fail .MissingAccountName
+    }
+    if contains_colon(account_name) {
+        fail .InvalidAccountName
+    }
+
+    let secret_opt: Option<Secret> = .None
+    let algorithm: Algorithm = .Sha1
+    let digits_opt: Option<u8> = .None
+    let period_opt: Option<u64> = .None
+    let counter_opt: Option<u64> = .None
+    let is_steam: bool = otp_type is .Steam
+
+    if qmark < end {
+        let pos: u64 = qmark + 1u64
+        while pos < end {
+            let amp: u64 = find_byte_in(raw, pos, end, 38u8)
+            if amp > pos {
+                let eq: u64 = find_byte_in(raw, pos, amp, 61u8)
+                let key_raw: view str = uri[pos..eq]
+                let val_start: u64 = if eq < amp { eq + 1u64 } else { amp }
+                let val_raw: view str = uri[val_start..amp]
+                let key: str = uri_percent_decode_query(key_raw, pos)?
+                let val: str = uri_percent_decode_query(val_raw, val_start)?
+
+                if key == "secret" {
+                    let sec: Secret = Secret.from_base32(val)?
+                    secret_opt = .Some(sec)
+                } else if key == "issuer" {
+                    if contains_colon(val) {
+                        fail .InvalidIssuer
+                    }
+                    if issuer is .Some(path_iss) {
+                        if path_iss != val {
+                            fail .IssuerMismatch
+                        }
+                    } else {
+                        issuer = .Some(val)
+                    }
+                } else if key == "algorithm" {
+                    if eq_ascii_ignore_case(val, "steam") {
+                        is_steam = true
+                        algorithm = .Sha1
+                    } else {
+                        algorithm = Algorithm.from_str(val)?
+                    }
+                } else if key == "digits" {
+                    let d_u64: u64 = parse_strict_u64(val, val_start)?
+                    if d_u64 > 255u64 {
+                        fail .InvalidDigits { digits: 255u8 }
+                    }
+                    digits_opt = .Some(d_u64.to_u8())
+                } else if key == "period" {
+                    let p: u64 = parse_strict_u64(val, val_start)?
+                    if p == 0u64 {
+                        fail .InvalidStepZero
+                    }
+                    period_opt = .Some(p)
+                } else if key == "counter" {
+                    let c: u64 = parse_strict_u64(val, val_start)?
+                    counter_opt = .Some(c)
+                }
+            }
+            pos = if amp < end { amp + 1u64 } else { end }
+        }
+    }
+
+    let .Some(secret) = secret_opt else { fail .MissingSecret }
+
+    let final_type: OtpType = if is_steam { .Steam } else { otp_type }
+    match final_type {
+        .Steam => {
+            let digits: u8 = digits_opt ?? STEAM_DIGITS
+            if digits != STEAM_DIGITS {
+                fail .InvalidDigits { digits }
+            }
+            let period: u64 = period_opt ?? STEAM_STEP
+            OtpAuthUri {
+                otp_type: .Steam,
+                issuer: if issuer is .Some(_) { issuer } else { .Some("Steam") },
+                account_name,
+                secret,
+                algorithm: .Sha1,
+                digits: STEAM_DIGITS,
+                period: .Some(period),
+                counter: .None,
+            }
+        },
+        .Totp => {
+            let digits: u8 = digits_opt ?? 6u8
+            validate_rfc_digits(digits)?
+            let period: u64 = period_opt ?? 30u64
+            OtpAuthUri {
+                otp_type: .Totp,
+                issuer,
+                account_name,
+                secret,
+                algorithm,
+                digits,
+                period: .Some(period),
+                counter: .None,
+            }
+        },
+        .Hotp => {
+            let digits: u8 = digits_opt ?? 6u8
+            validate_rfc_digits(digits)?
+            let .Some(counter) = counter_opt else { fail .MissingCounter }
+            OtpAuthUri {
+                otp_type: .Hotp,
+                issuer,
+                account_name,
+                secret,
+                algorithm,
+                digits,
+                period: .None,
+                counter: .Some(counter),
+            }
+        },
+    }
+}
+
+/// Formats `u` as a canonical RFC 3986 percent-encoded `otpauth://` Key URI with lossless round-trip.
+///
+/// Parameter ordering matches canonical `totp-rs` / Google Authenticator conventions:
+/// `secret`, optional `digits` (when != 6), optional `algorithm` (when != SHA1, or `SHA1` for Steam),
+/// optional `issuer`, optional `period` (TOTP when != 30), and required `counter` (HOTP).
+pub fn OtpAuthUri.to_otpauth_uri(u: OtpAuthUri) -> str fails { OtpError } {
+    if u.account_name.is_empty() {
+        fail .MissingAccountName
+    }
+    if contains_colon(u.account_name) {
+        fail .InvalidAccountName
+    }
+    if u.secret.is_empty() {
+        fail .MissingSecret
+    }
+    if u.issuer is .Some(iss) {
+        if contains_colon(iss) {
+            fail .InvalidIssuer
+        }
+    }
+    match u.otp_type {
+        .Steam => {
+            if u.digits != STEAM_DIGITS {
+                fail .InvalidDigits { digits: u.digits }
+            }
+        },
+        .Totp => {
+            validate_rfc_digits(u.digits)?
+            if u.period is .Some(p) {
+                if p == 0u64 {
+                    fail .InvalidStepZero
+                }
+            }
+        },
+        .Hotp => {
+            validate_rfc_digits(u.digits)?
+            if u.counter is .None {
+                fail .MissingCounter
+            }
+        },
+    }
+
+    let host: str = match u.otp_type {
+        .Totp => "totp",
+        .Hotp => "hotp",
+        .Steam => "steam",
+    }
+    let enc_account: str = uri_percent_encode(u.account_name)
+    let out: str = "otpauth://${host}/"
+    if u.issuer is .Some(iss) {
+        out.push(uri_percent_encode(iss))
+        out.push(":")
+    }
+    out.push(enc_account)
+    out.push("?secret=")
+    out.push(u.secret.to_base32())
+
+    if u.digits != 6u8 {
+        out.push("&digits=")
+        std.text.push_u64(mut out, u.digits.to_u64())
+    }
+    if u.otp_type is .Steam {
+        out.push("&algorithm=SHA1")
+    } else if !(u.algorithm is .Sha1) {
+        out.push("&algorithm=")
+        out.push(u.algorithm.as_str())
+    }
+    if u.issuer is .Some(iss) {
+        out.push("&issuer=")
+        out.push(uri_percent_encode(iss))
+    }
+    match u.otp_type {
+        .Totp => {
+            let p: u64 = u.period ?? 30u64
+            if p != 30u64 {
+                out.push("&period=")
+                std.text.push_u64(mut out, p)
+            }
+        },
+        .Steam => {
+            let p: u64 = u.period ?? STEAM_STEP
+            if p != STEAM_STEP {
+                out.push("&period=")
+                std.text.push_u64(mut out, p)
+            }
+        },
+        .Hotp => {
+            let c: u64 = u.counter ?? 0u64
+            out.push("&counter=")
+            std.text.push_u64(mut out, c)
+        },
+    }
+    out
+}
+
+/// Converts a `Totp` configuration into its canonical `OtpAuthUri`.
+pub fn Totp.to_uri(t: Totp) -> OtpAuthUri {
+    OtpAuthUri {
+        otp_type: .Totp,
+        issuer: t.issuer.clone(),
+        account_name: t.account_name.clone(),
+        secret: t.secret.clone(),
+        algorithm: t.algorithm,
+        digits: t.digits,
+        period: .Some(t.step),
+        counter: .None,
+    }
+}
+
+/// Formats a `Totp` configuration as a canonical `otpauth://totp/...` URI string.
+pub fn Totp.to_otpauth_uri(t: Totp) -> str fails { OtpError } {
+    t.to_uri().to_otpauth_uri()?
+}
+
+/// Parses a strict RFC-compliant `Totp` (`>= 128`-bit secret, `6..=8` digits) from an `otpauth://totp/...` URI.
+pub fn Totp.from_otpauth_uri(uri: str) -> Totp fails { OtpError } {
+    let parsed: OtpAuthUri = parse_otpauth_uri(uri)?
+    if !(parsed.otp_type is .Totp) {
+        fail .InvalidUriHost
+    }
+    Totp.new(
+        parsed.algorithm,
+        parsed.digits,
+        1u16,
+        parsed.period ?? 30u64,
+        move parsed.secret,
+        move parsed.issuer,
+        move parsed.account_name,
+    )?
+}
+
+/// Parses a `Totp` from an `otpauth://totp/...` URI without enforcing the 128-bit secret length floor.
+pub fn Totp.from_otpauth_uri_unchecked(uri: str) -> Totp fails { OtpError } {
+    let parsed: OtpAuthUri = parse_otpauth_uri(uri)?
+    if !(parsed.otp_type is .Totp) {
+        fail .InvalidUriHost
+    }
+    Totp.new_unchecked(
+        parsed.algorithm,
+        parsed.digits,
+        1u16,
+        parsed.period ?? 30u64,
+        move parsed.secret,
+        move parsed.issuer,
+        move parsed.account_name,
+    )?
+}
+
+/// Converts an `Hotp` configuration into an `OtpAuthUri` with the supplied issuer and account name.
+pub fn Hotp.to_uri(h: Hotp, move issuer: Option<str>, move account_name: str) -> OtpAuthUri {
+    OtpAuthUri {
+        otp_type: .Hotp,
+        issuer,
+        account_name,
+        secret: h.secret.clone(),
+        algorithm: h.algorithm,
+        digits: h.digits,
+        period: .None,
+        counter: .Some(h.counter),
+    }
+}
+
+/// Formats an `Hotp` configuration as a canonical `otpauth://hotp/...` URI string.
+pub fn Hotp.to_otpauth_uri(h: Hotp, move issuer: Option<str>, move account_name: str) -> str fails { OtpError } {
+    h.to_uri(move issuer, move account_name).to_otpauth_uri()?
+}
+
+/// Parses an RFC-compliant `Hotp` (`>= 128`-bit secret) from an `otpauth://hotp/...` URI.
+pub fn Hotp.from_otpauth_uri(uri: str) -> Hotp fails { OtpError } {
+    let parsed: OtpAuthUri = parse_otpauth_uri(uri)?
+    if !(parsed.otp_type is .Hotp) {
+        fail .InvalidUriHost
+    }
+    let .Some(counter) = parsed.counter else { fail .MissingCounter }
+    Hotp.new(move parsed.secret, parsed.digits, parsed.algorithm, counter)?
+}
+
+/// Formats a `SteamGuard` configuration as a canonical `otpauth://steam/Steam:...` URI string.
+pub fn SteamGuard.to_otpauth_uri(sg: SteamGuard) -> str fails { OtpError } {
+    let u: OtpAuthUri = OtpAuthUri {
+        otp_type: .Steam,
+        issuer: .Some("Steam"),
+        account_name: sg.account_name.clone(),
+        secret: sg.secret.clone(),
+        algorithm: .Sha1,
+        digits: STEAM_DIGITS,
+        period: .Some(STEAM_STEP),
+        counter: .None,
+    }
+    u.to_otpauth_uri()?
+}
+
+/// Parses a `SteamGuard` configuration from an `otpauth://steam/...` URI (or an `otpauth://totp/...`
+/// URI whose issuer is `"Steam"`).
+pub fn SteamGuard.from_otpauth_uri(uri: str) -> SteamGuard fails { OtpError } {
+    let parsed: OtpAuthUri = parse_otpauth_uri(uri)?
+    let issuer_is_steam: bool = match parsed.issuer {
+        .Some(iss) => eq_ascii_ignore_case(iss, "steam"),
+        .None => false,
+    }
+    if !(parsed.otp_type is .Steam) && !issuer_is_steam {
+        fail .InvalidUriHost
+    }
+    SteamGuard.new(move parsed.secret, 1u16, move parsed.account_name)?
+}

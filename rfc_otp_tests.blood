@@ -1,0 +1,367 @@
+/// Conformance tests for RFC 4226 Appendix D (all 10 HOTP vectors), RFC 6238 Appendix B
+/// (all 18 TOTP SHA-1/SHA-256/SHA-512 vectors), `constantoine/totp-rs` reference vectors,
+/// RFC 4648 Base32 secret codec (strict & lenient), constant-time verification, and Steam Guard.
+namespace totp_otp
+
+test "RFC 4226 Appendix D: all 10 official HOTP SHA-1 vectors" {
+    let secret_bytes: [u8] = "12345678901234567890"
+    let expected_str: [str; 10] = [
+        "755224",
+        "287082",
+        "359152",
+        "969429",
+        "338314",
+        "254676",
+        "287922",
+        "162583",
+        "399871",
+        "520489",
+    ]
+    let expected_u32: [u32; 10] = [
+        755224u32,
+        287082u32,
+        359152u32,
+        969429u32,
+        338314u32,
+        254676u32,
+        287922u32,
+        162583u32,
+        399871u32,
+        520489u32,
+    ]
+
+    let secret: Secret = Secret.from_bytes_strict(secret_bytes)?
+    assert secret.to_base32() == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    let hotp: Hotp = Hotp.default_with_secret(secret.clone())?
+
+    for c: u64 in 0u64..10u64 {
+        assert hotp_code(secret_bytes, c, 6u8, .Sha1)? == expected_u32[c]
+        assert hotp_u32_zero_alloc(secret_bytes, c, 6u8, .Sha1)? == expected_u32[c]
+        assert hotp_str(secret_bytes, c, 6u8, .Sha1)? == expected_str[c]
+        assert hotp.generate(c)? == expected_str[c]
+        assert hotp.generate_u32(c)? == expected_u32[c]
+    }
+
+    // Sequential generation via Hotp.next()
+    let seq: Hotp = Hotp.new(secret.clone(), 6u8, .Sha1, 0u64)?
+    for c: u64 in 0u64..10u64 {
+        assert seq.counter == c
+        assert seq.generate_current()? == expected_str[c]
+        assert seq.next()? == expected_str[c]
+    }
+    assert seq.counter == 10u64
+
+    // RFC 4226 §7.4 resynchronization look-ahead verification
+    assert hotp.verify("755224", 0u64, 0u64) == .Some(1u64)
+    assert hotp.verify("969429", 0u64, 5u64) == .Some(4u64)
+    assert hotp.verify("520489", 0u64, 8u64) == .None
+    assert hotp.verify("520489", 0u64, 9u64) == .Some(10u64)
+
+    // Stateful verify_and_advance
+    let verifier: Hotp = Hotp.new(secret.clone(), 6u8, .Sha1, 0u64)?
+    assert verifier.verify_and_advance("359152", 5u64)
+    assert verifier.counter == 3u64
+    // Replay of counter 2 must now fail
+    assert !verifier.verify_and_advance("359152", 5u64)
+    assert verifier.counter == 3u64
+    // Counter 7 is within look-ahead of 5 from counter 3
+    assert verifier.verify_and_advance("162583", 5u64)
+    assert verifier.counter == 8u64
+
+    // Reject sign-prefixed or non-digit tokens
+    assert hotp.verify("+75522", 0u64, 5u64) == .None
+    assert hotp.verify("-75522", 0u64, 5u64) == .None
+    assert hotp.verify(" 75522", 0u64, 5u64) == .None
+    assert hotp.verify("7552240", 0u64, 5u64) == .None
+}
+
+test "RFC 6238 Appendix B: all 18 official TOTP vectors (SHA-1, SHA-256, SHA-512, 8 digits)" {
+    let key_sha1: [u8] = "12345678901234567890"
+    let key_sha256: [u8] = "12345678901234567890123456789012"
+    let key_sha512: [u8] = "1234567890123456789012345678901234567890123456789012345678901234"
+
+    let times: [u64; 6] = [
+        59u64,
+        1111111109u64,
+        1111111111u64,
+        1234567890u64,
+        2000000000u64,
+        20000000000u64,
+    ]
+    let want_sha1: [str; 6] = [
+        "94287082",
+        "07081804",
+        "14050471",
+        "89005924",
+        "69279037",
+        "65353130",
+    ]
+    let want_sha256: [str; 6] = [
+        "46119246",
+        "68084774",
+        "67062674",
+        "91819424",
+        "90698825",
+        "77737706",
+    ]
+    let want_sha512: [str; 6] = [
+        "90693936",
+        "25091201",
+        "99943326",
+        "93441116",
+        "38618901",
+        "47863826",
+    ]
+
+    let t1: Totp = Totp.new(.Sha1, 8u8, 0u16, 30u64, Secret.from_bytes_strict(key_sha1)?, .None, "rfc")?
+    let t256: Totp = Totp.new(.Sha256, 8u8, 0u16, 30u64, Secret.from_bytes_strict(key_sha256)?, .None, "rfc")?
+    let t512: Totp = Totp.new(.Sha512, 8u8, 0u16, 30u64, Secret.from_bytes_strict(key_sha512)?, .None, "rfc")?
+
+    for i: u64 in 0u64..6u64 {
+        let ts: u64 = times[i]
+        assert t1.generate_at(ts)? == want_sha1[i]
+        assert t256.generate_at(ts)? == want_sha256[i]
+        assert t512.generate_at(ts)? == want_sha512[i]
+
+        assert t1.verify_at(want_sha1[i], ts)
+        assert t256.verify_at(want_sha256[i], ts)
+        assert t512.verify_at(want_sha512[i], ts)
+
+        assert t1.verify_at_step(want_sha1[i], ts) == .Some(0i64)
+        assert t256.verify_at_step(want_sha256[i], ts) == .Some(0i64)
+        assert t512.verify_at_step(want_sha512[i], ts) == .Some(0i64)
+
+        assert totp_str(key_sha1, ts, 30u64, 8u8, .Sha1)? == want_sha1[i]
+        assert totp_str(key_sha256, ts, 30u64, 8u8, .Sha256)? == want_sha256[i]
+        assert totp_str(key_sha512, ts, 30u64, 8u8, .Sha512)? == want_sha512[i]
+    }
+    // Check leading-zero preservation specifically on 07081804
+    assert t1.generate_u32_at(1111111109u64)? == 7081804u32
+    assert t1.generate_at(1111111109u64)? == "07081804"
+}
+
+test "constantoine/totp-rs reference vectors: SHA1/SHA256/SHA512, skew, ttl, next_step, big skew" {
+    let raw: [u8] = "TestSecretSuperSecret"
+    let sec: Secret = Secret.from_bytes_strict(raw)?
+    assert sec.to_base32() == "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ"
+
+    let t1: Totp = Totp.new(.Sha1, 6u8, 1u16, 1u64, sec.clone(), .Some("Github"), "constantoine@github.com")?
+    let t256: Totp = Totp.new(.Sha256, 6u8, 0u16, 1u64, sec.clone(), .None, "")?
+    let t512: Totp = Totp.new(.Sha512, 6u8, 0u16, 1u64, sec.clone(), .None, "")?
+
+    assert t1.generate_at(1000u64)? == "659761"
+    assert t256.generate_at(1000u64)? == "076417"
+    assert t512.generate_at(1000u64)? == "473536"
+
+    // Skew window [-1, 0, +1] at t=1000 (step=1): 999 -> 174269, 1000 -> 659761, 1001 -> 260393
+    assert t1.generate_at(999u64)? == "174269"
+    assert t1.generate_at(1001u64)? == "260393"
+    assert t1.verify_at("174269", 1000u64)
+    assert t1.verify_at("659761", 1000u64)
+    assert t1.verify_at("260393", 1000u64)
+    assert t1.verify_at_step("174269", 1000u64) == .Some(-1i64)
+    assert t1.verify_at_step("659761", 1000u64) == .Some(0i64)
+    assert t1.verify_at_step("260393", 1000u64) == .Some(1i64)
+    assert t1.verify_at_counter("174269", 1000u64) == .Some(999u64)
+    assert t1.verify_at_counter("659761", 1000u64) == .Some(1000u64)
+    assert t1.verify_at_counter("260393", 1000u64) == .Some(1001u64)
+
+    // Step 998 and 1002 are outside skew=1
+    let tok_998: str = t1.generate_at(998u64)?
+    let tok_1002: str = t1.generate_at(1002u64)?
+    assert !t1.verify_at(tok_998, 1000u64)
+    assert !t1.verify_at(tok_1002, 1000u64)
+    assert !t1.verify_at("bogus!", 1000u64)
+
+    // Big skew larger than origin does not underflow (regression from totp-rs checks_token_big_skew)
+    let big: Totp = Totp.new(.Sha1, 6u8, 1001u16, 1u64, sec.clone(), .None, "")?
+    assert big.verify_at("659761", 1000u64)
+    assert big.verify_at_step("659761", 1000u64) == .Some(0i64)
+
+    // next_step_at & ttl_at (step = 30)
+    let t30: Totp = Totp.sha1_default(sec.clone(), .None, "")?
+    assert t30.step_at(0u64)? == 0u64
+    assert t30.next_step_at(0u64)? == 30u64
+    assert t30.next_step_at(29u64)? == 30u64
+    assert t30.next_step_at(30u64)? == 60u64
+    assert t30.ttl_at(0u64)? == 30u64
+    assert t30.ttl_at(1u64)? == 29u64
+    assert t30.ttl_at(29u64)? == 1u64
+    assert t30.ttl_at(30u64)? == 30u64
+}
+
+test "RFC 4648 Base32 Secret codec: strict, lenient, redaction, wipe, hex, boundaries" {
+    // totp-rs vector: "plain-string-secret-123"
+    let b32: str = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BNGEZDG"
+    let hex: str = "706c61696e2d737472696e672d7365637265742d313233"
+    let s1: Secret = Secret.from_base32_strict(b32)?
+    let s2: Secret = Secret.from_hex(hex)?
+    let s3: Secret = Secret.from_bytes_strict("plain-string-secret-123")?
+    assert s1 == s2
+    assert s2 == s3
+    assert s1.to_base32() == b32
+    assert s1.to_hex() == hex
+    assert s1.len() == 23u64
+    assert s1.bit_len() == 184u64
+    assert std.text.show(s1) == "<REDACTED>"
+
+    // Lenient decoding: lowercase, spaces, hyphens, tabs, padding
+    let messy: str = "  obwg-c2lo fvzx-i4tj\tnzts-243f mnzg-k5bn gezdg===  "
+    assert is_valid_base32_secret(messy)
+    assert !is_valid_base32_secret_strict(messy, 128u64)
+    let s_lenient: Secret = Secret.from_base32(messy)?
+    assert s_lenient == s1
+
+    // Grouped output roundtrips cleanly through lenient decoder
+    let grouped: str = s1.to_base32_grouped(4u64)
+    assert grouped == "OBWG C2LO FVZX I4TJ NZTS 243F MNZG K5BN GEZD G"
+    assert Secret.from_base32(grouped)? == s1
+
+    // Padded RFC 4648 encoding and strict decoding
+    let padded: str = s1.to_base32_padded()
+    assert padded == "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BNGEZDG==="
+    assert is_valid_base32_secret_strict(padded, 128u64)
+    assert Secret.from_base32_strict(padded)? == s1
+
+    // RFC 4648 §10 official Base32 test vectors ("f", "fo", "foo", "foob", "fooba", "foobar")
+    assert base32_encode("f", true) == "MY======"
+    assert base32_encode("fo", true) == "MZXQ===="
+    assert base32_encode("foo", true) == "MZXW6==="
+    assert base32_encode("foob", true) == "MZXW6YQ="
+    assert base32_encode("fooba", true) == "MZXW6YTB"
+    assert base32_encode("foobar", true) == "MZXW6YTBOI======"
+    assert base32_decode_strict("MY======")? == std.bytes.of_str("f")
+    assert base32_decode_strict("MZXQ====")? == std.bytes.of_str("fo")
+    assert base32_decode_strict("MZXW6===")? == std.bytes.of_str("foo")
+    assert base32_decode_strict("MZXW6YQ=")? == std.bytes.of_str("foob")
+    assert base32_decode_strict("MZXW6YTB")? == std.bytes.of_str("fooba")
+    assert base32_decode_strict("MZXW6YTBOI======")? == std.bytes.of_str("foobar")
+
+    // Strict mode rejects non-zero trailing bits (RFC 4648 §3.5): 'M', 'Z' has bottom 2 bits = 01 != 0
+    assert (try base32_decode_strict("MZ======")).is_err()
+    assert !is_valid_base32_secret_strict("MZ======", 8u64)
+    // Invalid lengths mod 8 (1, 3, 6)
+    assert (try base32_decode_strict("A")).is_err()
+    assert (try base32_decode_strict("ABC")).is_err()
+    assert (try base32_decode_strict("ABCDEF")).is_err()
+    // Invalid characters ('0', '1', '8', '9')
+    assert (try base32_decode_lenient("0189AAAA")).is_err()
+    // Padding in the middle
+    assert (try base32_decode_lenient("MZXW=YTB")).is_err()
+
+    // 16-byte (128-bit) minimum boundary
+    let sec16: Secret = Secret.from_bytes_strict([0u8; 16])?
+    assert sec16.bit_len() == 128u64
+    let r15: Result<Secret, OtpError> = try Secret.from_bytes_strict([0u8; 15])
+    assert r15 == .Err(.SecretTooShort { bits: 120u64, min_bits: 128u64 })
+
+    // Wipe clears secret bytes
+    let doomed: Secret = Secret.from_bytes("01234567890123456789")
+    assert doomed.len() == 20u64
+    doomed.wipe()
+    assert doomed.is_empty()
+}
+
+test "Totp & Hotp parameter validation boundaries and token digit parsing" {
+    let good: Secret = Secret.from_bytes("01234567890123456789")
+    let short: Secret = Secret.from_bytes("tooshort")
+
+    assert (try Totp.new(.Sha1, 5u8, 1u16, 30u64, good.clone(), .None, "")).err() == .Some(.InvalidDigits { digits: 5u8 })
+    assert (try Totp.new(.Sha1, 9u8, 1u16, 30u64, good.clone(), .None, "")).err() == .Some(.InvalidDigits { digits: 9u8 })
+    assert (try Totp.new(.Sha1, 6u8, 1u16, 0u64, good.clone(), .None, "")).err() == .Some(.InvalidStepZero)
+    assert (try Totp.new(.Sha1, 6u8, 1u16, 30u64, short.clone(), .None, "")).err() == .Some(.SecretTooShort { bits: 64u64, min_bits: 128u64 })
+    assert (try Totp.new(.Sha1, 6u8, 1u16, 30u64, good.clone(), .Some("Bad:Iss"), "user")).err() == .Some(.InvalidIssuer)
+    assert (try Totp.new(.Sha1, 6u8, 1u16, 30u64, good.clone(), .Some("Iss"), "bad:user")).err() == .Some(.InvalidAccountName)
+
+    // 6, 7, 8 digits all accepted in strict mode
+    for d: u8 in 6u8..=8u8 {
+        assert (try Totp.new(.Sha1, d, 1u16, 30u64, good.clone(), .None, "")).is_ok()
+        assert (try Hotp.new(good.clone(), d, .Sha256, 0u64)).is_ok()
+    }
+
+    // parse_otp_digits strictly rejects signs, whitespace, and alpha (totp-rs regression)
+    assert parse_otp_digits("08020", 5u8) == .Some(8020u32)
+    assert parse_otp_digits("+8020", 5u8) == .None
+    assert parse_otp_digits("-8020", 5u8) == .None
+    assert parse_otp_digits(" 8020", 5u8) == .None
+    assert parse_otp_digits("80 20", 5u8) == .None
+    assert parse_otp_digits("abc123", 6u8) == .None
+}
+
+test "Steam Guard TOTP: verified reference vectors, alphabet, skew, and rejections" {
+    let rfc_key: [u8] = "12345678901234567890"
+    assert steam_generate_at(rfc_key, 59u64) == "PV9M4"
+    assert steam_generate_at(rfc_key, 1234567890u64) == "VHHQY"
+
+    let test_key: [u8] = "TestSecretSuperSecret"
+    assert steam_generate_at(test_key, 29970u64) == "W5MK4"
+    assert steam_generate_at(test_key, 30000u64) == "HG3Y6"
+    assert steam_generate_at(test_key, 30030u64) == "3VYKF"
+
+    // Constant-time verification across skew window [-1, 0, +1]
+    assert steam_verify_at(test_key, "W5MK4", 30000u64, 1u16)
+    assert steam_verify_at(test_key, "HG3Y6", 30000u64, 1u16)
+    assert steam_verify_at(test_key, "3VYKF", 30000u64, 1u16)
+    assert steam_verify_at_step(test_key, "W5MK4", 30000u64, 1u16) == .Some(-1i64)
+    assert steam_verify_at_step(test_key, "HG3Y6", 30000u64, 1u16) == .Some(0i64)
+    assert steam_verify_at_step(test_key, "3VYKF", 30000u64, 1u16) == .Some(1i64)
+    assert !steam_verify_at(test_key, "W5MK4", 30000u64, 0u16)
+    assert !steam_verify_at(test_key, "3VYKF", 30000u64, 0u16)
+
+    // Reject characters outside Steam alphabet and wrong lengths
+    assert !steam_verify_at(test_key, "AAAAA", 30000u64, 1u16)
+    assert !steam_verify_at(test_key, "2222A", 30000u64, 1u16)
+    assert !steam_verify_at(test_key, "2345I", 30000u64, 1u16)
+    assert !steam_verify_at(test_key, "hg3y6", 30000u64, 1u16)
+    assert !steam_verify_at(test_key, "HG3Y", 30000u64, 1u16)
+    assert !steam_verify_at(test_key, "HG3Y66", 30000u64, 1u16)
+
+    // SteamGuard struct wrapper
+    let sg: SteamGuard = SteamGuard.new(Secret.from_bytes(test_key), 1u16, "constantoine")?
+    assert sg.generate_at(30000u64) == "HG3Y6"
+    assert sg.verify_at("W5MK4", 30000u64)
+    assert sg.verify_at_step("3VYKF", 30000u64) == .Some(1i64)
+    assert sg.ttl_at(30005u64) == 25u64
+    assert sg.next_step_at(30005u64) == 30030u64
+}
+
+test "edge boundaries: u64.MAX counter resync, t=0 with skew, and OtpError.format coverage" {
+    let sec: Secret = Secret.from_bytes_strict("12345678901234567890")?
+    let hotp: Hotp = Hotp.new(sec.clone(), 6u8, .Sha1, std.u64.MAX)?
+    let max_tok: str = hotp.generate(std.u64.MAX)?
+    assert hotp.verify(max_tok, std.u64.MAX, 10u64) == .Some(std.u64.MAX)
+
+    let totp: Totp = Totp.new(.Sha1, 6u8, 5u16, 30u64, sec.clone(), .Some("Edge"), "zero")?
+    let t0_tok: str = totp.generate_at(0u64)?
+    let t3_tok: str = totp.generate_at(90u64)?
+    assert totp.verify_at_step(t0_tok, 0u64) == .Some(0i64)
+    assert totp.verify_at_step(t3_tok, 0u64) == .Some(3i64)
+    assert totp.verify_at_step(t0_tok, 90u64) == .Some(-3i64)
+
+    // Verify diagnostic formatter produces non-empty messages across variants
+    assert !OtpError.Empty.format().is_empty()
+    assert !OtpError.InvalidBase32 { at: 3u64 }.format().is_empty()
+    assert !OtpError.InvalidBase32Length { len: 3u64 }.format().is_empty()
+    assert !OtpError.SecretTooShort { bits: 64u64, min_bits: 128u64 }.format().is_empty()
+    assert !OtpError.InvalidDigits { digits: 9u8 }.format().is_empty()
+    assert !OtpError.InvalidStepZero.format().is_empty()
+    assert !OtpError.InvalidAlgorithm.format().is_empty()
+    assert !OtpError.InvalidUriScheme.format().is_empty()
+    assert !OtpError.InvalidUriHost.format().is_empty()
+    assert !OtpError.InvalidUriEncoding { at: 0u64 }.format().is_empty()
+    assert !OtpError.MissingSecret.format().is_empty()
+    assert !OtpError.MissingCounter.format().is_empty()
+    assert !OtpError.MissingAccountName.format().is_empty()
+    assert !OtpError.InvalidAccountName.format().is_empty()
+    assert !OtpError.InvalidIssuer.format().is_empty()
+    assert !OtpError.IssuerMismatch.format().is_empty()
+    assert !OtpError.InvalidParameter { at: 1u64 }.format().is_empty()
+    assert !OtpError.MissingMigrationData.format().is_empty()
+    assert !OtpError.InvalidBase64 { at: 2u64 }.format().is_empty()
+    assert !OtpError.InvalidProtobuf { at: 4u64 }.format().is_empty()
+    assert !OtpError.UnsupportedMigrationOtpType { raw: 9u64 }.format().is_empty()
+    assert !OtpError.UnsupportedMigrationAlgorithm { raw: 9u64 }.format().is_empty()
+    assert !OtpError.InvalidRecoveryCode { at: 5u64 }.format().is_empty()
+    assert !OtpError.InvalidHex { at: 6u64 }.format().is_empty()
+    assert !OtpError.BufferTooSmall { needed: 16u64, provided: 4u64 }.format().is_empty()
+}

@@ -1,0 +1,560 @@
+/// RFC 4226 HOTP and RFC 6238 TOTP implementation in pure Blood.
+///
+/// All HMAC calculations use `std.crypto.{hmac_sha1_into, hmac_sha256_into, hmac_sha512_into}`
+/// directly on stack buffers with DSE-proof volatile zeroization and zero heap allocations.
+/// All token verifications scan the entire allowed window without short-circuiting and compare
+/// bytes in constant time to avoid leaking window offsets or prefix matches through timing.
+namespace totp_otp
+
+/// HMAC digest algorithm for RFC 4226 HOTP and RFC 6238 TOTP.
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    /// HMAC-SHA-1 (RFC 4226 / RFC 6238 default, widest authenticator app compatibility).
+    Sha1,
+    /// HMAC-SHA-256 (RFC 6238).
+    Sha256,
+    /// HMAC-SHA-512 (RFC 6238).
+    Sha512,
+}
+
+/// Canonical uppercase URI/wire name for `alg` (`"SHA1"`, `"SHA256"`, or `"SHA512"`).
+pub fn Algorithm.as_str(alg: Algorithm) -> str {
+    match alg {
+        .Sha1 => "SHA1",
+        .Sha256 => "SHA256",
+        .Sha512 => "SHA512",
+    }
+}
+
+/// Digest length in bytes produced by `alg` (`20`, `32`, or `64`).
+pub fn Algorithm.digest_len(alg: Algorithm) -> u64 {
+    match alg {
+        .Sha1 => 20u64,
+        .Sha256 => 32u64,
+        .Sha512 => 64u64,
+    }
+}
+
+/// Case-insensitive equality helper for short ASCII strings with zero allocations.
+@inline
+priv fn eq_ascii_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i: u64 in 0u64..a.len() {
+        let ca: u8 = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an algorithm name (`"SHA1"`, `"SHA256"`, `"SHA512"`, case-insensitive).
+pub fn Algorithm.from_str(name: str) -> Algorithm fails { OtpError } {
+    let raw: [u8] = name
+    if eq_ascii_ignore_case(raw, "sha1") {
+        .Sha1
+    } else if eq_ascii_ignore_case(raw, "sha256") {
+        .Sha256
+    } else if eq_ascii_ignore_case(raw, "sha512") {
+        .Sha512
+    } else {
+        fail .InvalidAlgorithm
+    }
+}
+
+/// Powers of 10 from `10^0` through `10^9` (fits in `u32`).
+priv const POW10: [u32; 10] = [
+    1u32,
+    10u32,
+    100u32,
+    1000u32,
+    10000u32,
+    100000u32,
+    1000000u32,
+    10000000u32,
+    100000000u32,
+    1000000000u32,
+]
+
+/// Encodes a 64-bit counter in big-endian byte order onto a stack buffer (RFC 4226 §5.1).
+@inline
+priv fn encode_counter_be(counter: u64) -> [u8; 8] {
+    [
+        ((counter >> 56u64) & 0xffu64).to_u8(),
+        ((counter >> 48u64) & 0xffu64).to_u8(),
+        ((counter >> 40u64) & 0xffu64).to_u8(),
+        ((counter >> 32u64) & 0xffu64).to_u8(),
+        ((counter >> 24u64) & 0xffu64).to_u8(),
+        ((counter >> 16u64) & 0xffu64).to_u8(),
+        ((counter >> 8u64) & 0xffu64).to_u8(),
+        (counter & 0xffu64).to_u8(),
+    ]
+}
+
+/// Performs RFC 4226 §5.3 dynamic truncation over `digest[0..digest_len]`, returning the 31-bit
+/// unsigned binary code (`0..=0x7FFF_FFFF`).
+@inline
+priv fn dynamic_truncate(digest: [u8], digest_len: u64) -> u32
+    requires digest_len >= 20u64 && digest_len <= digest.len()
+{
+    let offset: u64 = (digest[digest_len - 1u64] & 0x0fu8).to_u64()
+    ((digest[offset].to_u32() & 0x7fu32) << 24u32)
+        | (digest[offset + 1u64].to_u32() << 16u32)
+        | (digest[offset + 2u64].to_u32() << 8u32)
+        | digest[offset + 3u64].to_u32()
+}
+
+/// Computes the raw 31-bit RFC 4226 §5.3 dynamically truncated HMAC code for `(secret, counter, alg)`
+/// using only stack buffers (zero heap allocations) and volatile-zeroing the HMAC digest before return.
+pub fn hotp_truncate_zero_alloc(secret: [u8], counter: u64, alg: Algorithm) -> u32 {
+    let msg: [u8; 8] = encode_counter_be(counter)
+    let digest: [u8; 64] = [0u8; 64]
+    let dlen: u64 = match alg {
+        .Sha1 => {
+            std.crypto.hmac_sha1_into(secret, msg, mut digest[0u64..20u64])
+            20u64
+        },
+        .Sha256 => {
+            std.crypto.hmac_sha256_into(secret, msg, mut digest[0u64..32u64])
+            32u64
+        },
+        .Sha512 => {
+            std.crypto.hmac_sha512_into(secret, msg, mut digest[0u64..64u64])
+            64u64
+        },
+    }
+    let code31: u32 = dynamic_truncate(digest, dlen)
+    std.mem.volatile_zero(mut digest)
+    code31
+}
+
+/// Zero-allocation RFC 4226 HOTP numeric calculation returning a code in `0..10^digits`.
+/// Accepts `digits` in `1..=9` (RFC 4226 standard is `6..=8`).
+pub fn hotp_u32_zero_alloc(secret: [u8], counter: u64, digits: u8, alg: Algorithm) -> u32 fails { OtpError } {
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
+    }
+    let code31: u32 = hotp_truncate_zero_alloc(secret, counter, alg)
+    code31 % POW10[digits.to_u64()]
+}
+
+/// Zero-allocation RFC 6238 TOTP numeric calculation at `unix_time` (seconds since Unix epoch)
+/// with interval `step` (seconds), returning a code in `0..10^digits`.
+pub fn totp_u32_zero_alloc(secret: [u8], unix_time: u64, step: u64, digits: u8, alg: Algorithm) -> u32 fails { OtpError } {
+    if step == 0u64 {
+        fail .InvalidStepZero
+    }
+    hotp_u32_zero_alloc(secret, unix_time / step, digits, alg)?
+}
+
+/// Computes an RFC 4226 HOTP numeric code (`0..10^digits`).
+pub fn hotp_code(secret: [u8], counter: u64, digits: u8, alg: Algorithm) -> u32 fails { OtpError } {
+    hotp_u32_zero_alloc(secret, counter, digits, alg)?
+}
+
+/// Computes an RFC 6238 TOTP numeric code (`0..10^digits`) at `unix_time`.
+pub fn totp_code(secret: [u8], unix_time: u64, step: u64, digits: u8, alg: Algorithm) -> u32 fails { OtpError } {
+    totp_u32_zero_alloc(secret, unix_time, step, digits, alg)?
+}
+
+/// Infalible internal helper writing exactly `digits` (`1..=9`) zero-padded ASCII decimal bytes
+/// into `out[0..digits]` without heap allocation.
+@inline
+priv fn write_otp_digits_unchecked(code: u32, digits: u8, mut out: [u8])
+    requires digits >= 1u8 && digits <= 9u8 && out.len() >= digits.to_u64()
+{
+    let d: u64 = digits.to_u64()
+    let v: u32 = code % POW10[d]
+    let i: u64 = d
+    while i > 0u64 {
+        i -= 1u64
+        out[i] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+    }
+}
+
+/// Formats `code` as exactly `digits` zero-padded ASCII decimal bytes into `out[0..digits]`
+/// without heap allocation, returning `digits`.
+pub fn format_otp_digits_into(code: u32, digits: u8, mut out: [u8]) -> u64 fails { OtpError } {
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
+    }
+    let d: u64 = digits.to_u64()
+    if out.len() < d {
+        fail .BufferTooSmall { needed: d, provided: out.len() }
+    }
+    write_otp_digits_unchecked(code, digits, mut out)
+    d
+}
+
+/// Formats `code` as a zero-padded `digits`-character decimal string (e.g. `"076417"`).
+pub fn format_otp_digits(code: u32, digits: u8) -> str fails { OtpError } {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = format_otp_digits_into(code, digits, mut buf)?
+    let out: str = ""
+    for i: u64 in 0u64..n {
+        std.text.push_byte(mut out, buf[i] & 127u8)
+    }
+    std.mem.volatile_zero(mut buf)
+    out
+}
+
+/// Parses an exact `digits`-character ASCII decimal OTP string into its numeric `u32` value.
+/// Strictly rejects signs (`+`/`-`), whitespace, non-digits, or wrong lengths.
+pub fn parse_otp_digits(token: str, digits: u8) -> Option<u32> {
+    if digits < 1u8 || digits > 9u8 {
+        return .None
+    }
+    let raw: [u8] = token
+    if raw.len() != digits.to_u64() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i: u64 in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    .Some(acc)
+}
+
+/// Computes a zero-padded RFC 4226 HOTP string (`digits` in `1..=9`, standard `6..=8`).
+pub fn hotp_str(secret: [u8], counter: u64, digits: u8, alg: Algorithm) -> str fails { OtpError } {
+    let code: u32 = hotp_u32_zero_alloc(secret, counter, digits, alg)?
+    format_otp_digits(code, digits)?
+}
+
+/// Computes a zero-padded RFC 6238 TOTP string at `unix_time` for interval `step`.
+pub fn totp_str(secret: [u8], unix_time: u64, step: u64, digits: u8, alg: Algorithm) -> str fails { OtpError } {
+    let code: u32 = totp_u32_zero_alloc(secret, unix_time, step, digits, alg)?
+    format_otp_digits(code, digits)?
+}
+
+/// Branchless constant-time byte slice equality returning `1u64` if equal and `0u64` otherwise.
+/// Uses `black_box` barriers and `std.crypto.ct_is_zero_u64` so no branch depends on byte values.
+@inline
+priv fn ct_eq_bytes_bit(a: [u8], b: [u8]) -> u64 requires a.len() == b.len() {
+    let diff: u64 = 0u64.black_box()
+    for i: u64 in 0u64..a.len() {
+        let d: u64 = (a[i].to_u64() ^ b[i].to_u64()).black_box()
+        diff = (diff | d).black_box()
+    }
+    std.crypto.ct_is_zero_u64(diff)
+}
+
+/// Validates RFC 4226 / RFC 6238 compliant digit count (`6`, `7`, or `8`).
+priv fn validate_rfc_digits(digits: u8) fails { OtpError } {
+    if digits < 6u8 || digits > 8u8 {
+        fail .InvalidDigits { digits }
+    }
+}
+
+/// Validates non-strict digit count (`1..=9`).
+priv fn validate_any_digits(digits: u8) fails { OtpError } {
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
+    }
+}
+
+/// Checks whether `s` contains the forbidden `:` label separator.
+priv fn contains_colon(s: str) -> bool {
+    let raw: [u8] = s
+    for b: u8 in raw {
+        if b == 58u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// RFC 4226 HMAC-Based One-Time Password (HOTP) generator and verifier.
+@derive(Eq, Show)
+pub struct Hotp {
+    /// Shared secret bytes.
+    pub secret: Secret
+    /// Number of decimal digits (`6`, `7`, or `8` per RFC 4226).
+    pub digits: u8
+    /// HMAC digest algorithm (`Sha1`, `Sha256`, or `Sha512`).
+    pub algorithm: Algorithm
+    /// Current moving-factor counter.
+    pub counter: u64
+}
+
+/// Constructs an RFC 4226-compliant `Hotp` instance (`digits` in `6..=8`, `secret >= 128` bits).
+pub fn Hotp.new(move secret: Secret, digits: u8, algorithm: Algorithm, counter: u64) -> Hotp fails { OtpError } {
+    validate_rfc_digits(digits)?
+    secret.validate_min_bits(MIN_SECRET_BYTES_RFC * 8u64)?
+    Hotp { secret, digits, algorithm, counter }
+}
+
+/// Constructs an `Hotp` instance without enforcing the 128-bit secret minimum or `6..=8` digit cap
+/// (still enforces `digits` in `1..=9`). Useful for legacy tokens or custom test vectors.
+pub fn Hotp.new_unchecked(move secret: Secret, digits: u8, algorithm: Algorithm, counter: u64) -> Hotp fails { OtpError } {
+    validate_any_digits(digits)?
+    Hotp { secret, digits, algorithm, counter }
+}
+
+/// Constructs an RFC 4226-compliant `Hotp` with standard defaults (`6` digits, `Sha1`, counter `0`).
+pub fn Hotp.default_with_secret(move secret: Secret) -> Hotp fails { OtpError } {
+    Hotp.new(move secret, 6u8, .Sha1, 0u64)?
+}
+
+/// Generates the numeric HOTP code at `counter`.
+pub fn Hotp.generate_u32(h: Hotp, counter: u64) -> u32 fails { OtpError } {
+    hotp_u32_zero_alloc(h.secret.as_bytes(), counter, h.digits, h.algorithm)?
+}
+
+/// Generates the zero-padded HOTP string at `counter`.
+pub fn Hotp.generate(h: Hotp, counter: u64) -> str fails { OtpError } {
+    hotp_str(h.secret.as_bytes(), counter, h.digits, h.algorithm)?
+}
+
+/// Generates the zero-padded HOTP string for `h.counter`.
+pub fn Hotp.generate_current(h: Hotp) -> str fails { OtpError } {
+    hotp_str(h.secret.as_bytes(), h.counter, h.digits, h.algorithm)?
+}
+
+/// Generates the HOTP string for `h.counter` and increments `h.counter` by 1.
+pub fn Hotp.next(mut h: Hotp) -> str fails { OtpError } {
+    let code: str = hotp_str(h.secret.as_bytes(), h.counter, h.digits, h.algorithm)?
+    if h.counter < std.u64.MAX {
+        h.counter += 1u64
+    }
+    code
+}
+
+/// Verifies `token` against counters `[counter ..= counter + look_ahead]` (saturated at `u64.MAX`)
+/// using constant-time byte comparisons across the entire look-ahead window without short-circuiting.
+///
+/// Returns `.Some(next_counter)` (i.e. `matched_counter + 1`) for RFC 4226 §7.4 counter resynchronization,
+/// or `.None` if no counter in the window matched.
+pub fn Hotp.verify(h: Hotp, token: str, counter: u64, look_ahead: u64) -> Option<u64> {
+    if h.digits < 1u8 || h.digits > 9u8 {
+        return .None
+    }
+    let d: u64 = h.digits.to_u64()
+    let tok_bytes: [u8] = token
+    if tok_bytes.len() != d {
+        return .None
+    }
+    let max_off: u64 = std.num.min(look_ahead, std.u64.MAX - counter)
+    let exp_buf: [u8; 16] = [0u8; 16]
+    let found: u64 = 0u64.black_box()
+    let matched_counter: u64 = 0u64
+    let secret_bytes: [u8] = h.secret.as_bytes()
+    let pow: u32 = POW10[d]
+
+    for off: u64 in 0u64..=max_off {
+        let c: u64 = counter + off
+        let code: u32 = hotp_truncate_zero_alloc(secret_bytes, c, h.algorithm) % pow
+        write_otp_digits_unchecked(code, h.digits, mut exp_buf)
+        let eq_bit: u64 = ct_eq_bytes_bit(tok_bytes, exp_buf[0u64..d])
+        let first: u64 = eq_bit & (1u64 ^ found)
+        matched_counter = std.crypto.ct_select_u64(first, c, matched_counter)
+        found = found | eq_bit
+    }
+    std.mem.volatile_zero(mut exp_buf)
+    if found == 1u64 {
+        let next_c: u64 = if matched_counter < std.u64.MAX { matched_counter + 1u64 } else { std.u64.MAX }
+        .Some(next_c)
+    } else {
+        .None
+    }
+}
+
+/// Verifies `token` against `[h.counter ..= h.counter + look_ahead]` and updates `h.counter`
+/// to the resynchronized next counter on success.
+pub fn Hotp.verify_and_advance(mut h: Hotp, token: str, look_ahead: u64) -> bool {
+    match h.verify(token, h.counter, look_ahead) {
+        .Some(next_counter) => {
+            h.counter = next_counter
+            true
+        },
+        .None => false,
+    }
+}
+
+/// RFC 6238 Time-Based One-Time Password (TOTP) generator and verifier.
+///
+/// Every time-dependent operation takes an explicit `unix_time: u64` (seconds since Unix epoch)
+/// for 100% determinism and zero OS/clock capabilities (`caps: []`, freestanding `wasm32`).
+@derive(Eq, Show)
+pub struct Totp {
+    /// HMAC algorithm (`Sha1`, `Sha256`, or `Sha512`).
+    pub algorithm: Algorithm
+    /// Number of decimal digits (`6`, `7`, or `8` per RFC 6238 / RFC 4226).
+    pub digits: u8
+    /// Allowed step skew in both directions (`[step - skew ..= step + skew]`). RFC 6238 recommends `1`.
+    pub skew: u16
+    /// Duration of one time step in seconds (RFC 6238 recommends `30`).
+    pub step: u64
+    /// Shared secret bytes.
+    pub secret: Secret
+    /// Optional service/provider issuer name (must not contain `:`).
+    pub issuer: Option<str>
+    /// Account identifier (e.g. email or username; must not contain `:`).
+    pub account_name: str
+}
+
+/// Constructs an RFC 6238-compliant `Totp` instance:
+/// - `digits` in `6..=8`
+/// - `step > 0`
+/// - `secret >= 128` bits (16 bytes)
+/// - neither `issuer` nor `account_name` contains `:`
+pub fn Totp.new(
+    algorithm: Algorithm,
+    digits: u8,
+    skew: u16,
+    step: u64,
+    move secret: Secret,
+    move issuer: Option<str>,
+    move account_name: str,
+) -> Totp fails { OtpError } {
+    validate_rfc_digits(digits)?
+    if step == 0u64 {
+        fail .InvalidStepZero
+    }
+    secret.validate_min_bits(MIN_SECRET_BYTES_RFC * 8u64)?
+    if issuer is .Some(iss) {
+        if contains_colon(iss) {
+            fail .InvalidIssuer
+        }
+    }
+    if !account_name.is_empty() && contains_colon(account_name) {
+        fail .InvalidAccountName
+    }
+    Totp { algorithm, digits, skew, step, secret, issuer, account_name }
+}
+
+/// Constructs a `Totp` instance without enforcing the 128-bit secret minimum, `6..=8` digit cap,
+/// or `:` restrictions (still enforces `digits` in `1..=9` and `step > 0`).
+pub fn Totp.new_unchecked(
+    algorithm: Algorithm,
+    digits: u8,
+    skew: u16,
+    step: u64,
+    move secret: Secret,
+    move issuer: Option<str>,
+    move account_name: str,
+) -> Totp fails { OtpError } {
+    validate_any_digits(digits)?
+    if step == 0u64 {
+        fail .InvalidStepZero
+    }
+    Totp { algorithm, digits, skew, step, secret, issuer, account_name }
+}
+
+/// Constructs an RFC 6238-compliant `Totp` with standard defaults (`Sha1`, `6` digits, `skew: 1`, `step: 30`).
+pub fn Totp.sha1_default(move secret: Secret, move issuer: Option<str>, move account_name: str) -> Totp fails { OtpError } {
+    Totp.new(.Sha1, 6u8, 1u16, 30u64, move secret, move issuer, move account_name)?
+}
+
+/// Current time-step counter `floor(unix_time / step)` for `t`.
+pub fn Totp.step_at(t: Totp, unix_time: u64) -> u64 fails { OtpError } {
+    if t.step == 0u64 {
+        fail .InvalidStepZero
+    }
+    unix_time / t.step
+}
+
+/// Timestamp (Unix seconds) of the first second of the next time step after `unix_time`.
+pub fn Totp.next_step_at(t: Totp, unix_time: u64) -> u64 fails { OtpError } {
+    if t.step == 0u64 {
+        fail .InvalidStepZero
+    }
+    let current_step: u64 = unix_time / t.step
+    (current_step + 1u64) * t.step
+}
+
+/// Remaining lifetime (in seconds, `1..=step`) of the token valid at `unix_time`.
+pub fn Totp.ttl_at(t: Totp, unix_time: u64) -> u64 fails { OtpError } {
+    if t.step == 0u64 {
+        fail .InvalidStepZero
+    }
+    t.step - (unix_time % t.step)
+}
+
+/// Generates the numeric TOTP code (`0..10^digits`) at `unix_time`.
+pub fn Totp.generate_u32_at(t: Totp, unix_time: u64) -> u32 fails { OtpError } {
+    totp_u32_zero_alloc(t.secret.as_bytes(), unix_time, t.step, t.digits, t.algorithm)?
+}
+
+/// Generates the zero-padded TOTP string at `unix_time`.
+pub fn Totp.generate_at(t: Totp, unix_time: u64) -> str fails { OtpError } {
+    totp_str(t.secret.as_bytes(), unix_time, t.step, t.digits, t.algorithm)?
+}
+
+/// Internal constant-time verification scanning the full window `[origin - skew ..= origin + skew]`
+/// without short-circuiting, returning the matched absolute step number if any.
+priv fn totp_verify_window_counter(t: Totp, token: str, unix_time: u64) -> Option<u64> {
+    if t.step == 0u64 || t.digits < 1u8 || t.digits > 9u8 {
+        return .None
+    }
+    let d: u64 = t.digits.to_u64()
+    let tok_bytes: [u8] = token
+    if tok_bytes.len() != d {
+        return .None
+    }
+    let origin: u64 = unix_time / t.step
+    let skew64: u64 = t.skew.to_u64()
+    let start: u64 = if origin >= skew64 { origin - skew64 } else { 0u64 }
+    let end: u64 = if std.u64.MAX - origin >= skew64 { origin + skew64 } else { std.u64.MAX }
+    let span: u64 = end - start
+
+    let exp_buf: [u8; 16] = [0u8; 16]
+    let found: u64 = 0u64.black_box()
+    let matched_step: u64 = 0u64
+    let secret_bytes: [u8] = t.secret.as_bytes()
+    let pow: u32 = POW10[d]
+
+    for off: u64 in 0u64..=span {
+        let s: u64 = start + off
+        let code: u32 = hotp_truncate_zero_alloc(secret_bytes, s, t.algorithm) % pow
+        write_otp_digits_unchecked(code, t.digits, mut exp_buf)
+        let eq_bit: u64 = ct_eq_bytes_bit(tok_bytes, exp_buf[0u64..d])
+        let first: u64 = eq_bit & (1u64 ^ found)
+        matched_step = std.crypto.ct_select_u64(first, s, matched_step)
+        found = found | eq_bit
+    }
+    std.mem.volatile_zero(mut exp_buf)
+    if found == 1u64 { .Some(matched_step) } else { .None }
+}
+
+/// Verifies `token` at `unix_time` across `[step - skew ..= step + skew]` in constant time
+/// (scanning the entire window without short-circuiting).
+pub fn Totp.verify_at(t: Totp, token: str, unix_time: u64) -> bool {
+    totp_verify_window_counter(t, token, unix_time).is_some()
+}
+
+/// Verifies `token` at `unix_time` across `[step - skew ..= step + skew]` in constant time
+/// without short-circuiting, returning the signed step delta in `-skew..=+skew` for replay
+/// protection and clock-drift telemetry.
+pub fn Totp.verify_at_step(t: Totp, token: str, unix_time: u64) -> Option<i64> {
+    if t.step == 0u64 {
+        return .None
+    }
+    let origin: u64 = unix_time / t.step
+    match totp_verify_window_counter(t, token, unix_time) {
+        .Some(matched) => {
+            let delta: i64 = if matched >= origin {
+                (matched - origin).to_i64()
+            } else {
+                -((origin - matched).to_i64())
+            }
+            .Some(delta)
+        },
+        .None => .None,
+    }
+}
+
+/// Verifies `token` at `unix_time` across `[step - skew ..= step + skew]` in constant time
+/// without short-circuiting, returning the matched absolute time-step counter (`origin + delta`)
+/// for RFC 6238 §5.2 replay protection (store the last accepted step and reject `<= last_step`).
+pub fn Totp.verify_at_counter(t: Totp, token: str, unix_time: u64) -> Option<u64> {
+    totp_verify_window_counter(t, token, unix_time)
+}

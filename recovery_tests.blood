@@ -1,0 +1,83 @@
+/// Tests for recovery / backup codes: canonical `XXXX-XXXX` normalization, deterministic
+/// formatting from entropy bytes, SHA-256 constant-time verification (single and batch),
+/// and batch parsing/formatting.
+namespace totp_otp
+
+test "recovery codes: canonical XXXX-XXXX normalization and deterministic entropy formatting" {
+    assert normalize_recovery_code("abcd1234")? == "ABCD-1234"
+    assert normalize_recovery_code("abcd-1234")? == "ABCD-1234"
+    assert normalize_recovery_code("  ab cd - 12 34 \t")? == "ABCD-1234"
+    assert normalize_recovery_code("ABCD-1234")? == "ABCD-1234"
+    assert is_valid_recovery_code("ab12-cd34")
+    assert is_valid_recovery_code("9876 5432")
+
+    // Invalid recovery codes
+    assert !is_valid_recovery_code("")
+    assert !is_valid_recovery_code("ABC-1234")
+    assert !is_valid_recovery_code("ABCD-12345")
+    assert !is_valid_recovery_code("ABCD!1234")
+    assert (try normalize_recovery_code("")).err() == .Some(.Empty)
+    assert (try normalize_recovery_code("ABCD_1234")).err() == .Some(.InvalidRecoveryCode { at: 4u64 })
+    assert (try normalize_recovery_code("ABCD123")).is_err()
+
+    // Deterministic formatting from 5 entropy bytes (40 bits -> 8 unambiguous chars)
+    let c0: str = format_recovery_code_from_bytes([0u8, 0u8, 0u8, 0u8, 0u8])?
+    assert c0 == "2222-2222"
+    let cmax: str = format_recovery_code_from_bytes([255u8, 255u8, 255u8, 255u8, 255u8])?
+    assert cmax == "ZZZZ-ZZZZ"
+    let c_ent: str = format_recovery_code_from_bytes([0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8])?
+    assert c_ent.len() == 9u64
+    assert is_valid_recovery_code(c_ent)
+    assert normalize_recovery_code(c_ent)? == c_ent
+    // Insufficient entropy rejected
+    assert (try format_recovery_code_from_bytes([1u8, 2u8, 3u8, 4u8])).err() == .Some(.SecretTooShort { bits: 32u64, min_bits: 40u64 })
+}
+
+test "recovery codes: SHA-256 reference vector and constant-time single & batch verification" {
+    // Verified independently: SHA-256("ABCD-1234")
+    let want_hex: str = "01ce39a48e5f5e14ef4a9074f5dfce4eea6d27d766ce554f6a9f92cf078e936b"
+    assert hash_recovery_code_hex("ABCD-1234")? == want_hex
+    assert hash_recovery_code_hex("abcd 1234")? == want_hex
+    assert hash_recovery_code_hex("ab-cd-12-34")? == want_hex
+
+    let h0: [u8; 32] = hash_recovery_code("ABCD-1234")?
+    let h1: [u8; 32] = hash_recovery_code("WXYZ-9876")?
+    let h2: [u8; 32] = hash_recovery_code("K7M2-P4Q9")?
+
+    assert verify_recovery_code_hash("abcd1234", h0)
+    assert verify_recovery_code_hash("ABCD-1234", h0)
+    assert !verify_recovery_code_hash("ABCD-1235", h0)
+    assert !verify_recovery_code_hash("not-valid!", h0)
+
+    assert verify_recovery_code_hash_hex("abcd 1234", want_hex)
+    assert !verify_recovery_code_hash_hex("abcd 1235", want_hex)
+    assert !verify_recovery_code_hash_hex("abcd 1234", "short")
+    assert !verify_recovery_code_hash_hex("abcd 1234", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+
+    // Constant-time full-batch scan
+    let batch_hashes: [[u8; 32]; 3] = [h0, h1, h2]
+    assert verify_recovery_code_in_batch("ab cd 12 34", batch_hashes) == .Some(0u64)
+    assert verify_recovery_code_in_batch("wxyz-9876", batch_hashes) == .Some(1u64)
+    assert verify_recovery_code_in_batch("k7m2p4q9", batch_hashes) == .Some(2u64)
+    assert verify_recovery_code_in_batch("0000-0000", batch_hashes) == .None
+    assert verify_recovery_code_in_batch("bad", batch_hashes) == .None
+}
+
+test "recovery codes: batch parsing and canonical formatting" {
+    let raw_batch: str = "\n  abcd 1234, efgh-5678 ; 99990000\r\n\r\n  k7m2-p4q9  \n"
+    let parsed: Vec<str> = parse_recovery_code_batch(raw_batch)?
+    assert parsed.len() == 4u64
+    assert parsed[0u64] == "ABCD-1234"
+    assert parsed[1u64] == "EFGH-5678"
+    assert parsed[2u64] == "9999-0000"
+    assert parsed[3u64] == "K7M2-P4Q9"
+
+    let formatted: str = format_recovery_code_batch(parsed)?
+    assert formatted == "ABCD-1234\nEFGH-5678\n9999-0000\nK7M2-P4Q9"
+    assert parse_recovery_code_batch(formatted)? == parsed
+
+    // Empty / delimiter-only / malformed batches fail cleanly
+    assert (try parse_recovery_code_batch("")).err() == .Some(.Empty)
+    assert (try parse_recovery_code_batch(" , ; \n \r\n ")).err() == .Some(.Empty)
+    assert (try parse_recovery_code_batch("ABCD-1234\nBAD!\nEFGH-5678")).is_err()
+}

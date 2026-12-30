@@ -1,0 +1,154 @@
+/// Steam Guard 5-character TOTP generator and constant-time verifier.
+///
+/// Uses HMAC-SHA-1 with a 30-second step, RFC 4226 §5.3 31-bit dynamic truncation,
+/// and base-26 encoding (least-significant digit first) over the official 26-character
+/// Steam Guard alphabet `"23456789BCDFGHJKMNPQRTVWXY"`.
+namespace totp_otp
+
+/// Official 26-character Steam Guard alphabet (omits visually ambiguous `0, 1, A, E, I, L, O, S, U, Z`).
+pub const STEAM_ALPHABET: str = "23456789BCDFGHJKMNPQRTVWXY"
+
+/// Standard Steam Guard TOTP time step in seconds.
+pub const STEAM_STEP: u64 = 30u64
+
+/// Standard Steam Guard code length in characters.
+pub const STEAM_DIGITS: u8 = 5u8
+
+priv const STEAM_CHARS: [u8; 26] = [
+    50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+    66u8, 67u8, 68u8, 70u8, 71u8, 72u8, 74u8, 75u8,
+    77u8, 78u8, 80u8, 81u8, 82u8, 84u8, 86u8, 87u8,
+    88u8, 89u8,
+]
+
+/// Infalible internal helper writing a 5-character Steam Guard code into `out[0..5]`.
+@inline
+priv fn write_steam_code_unchecked(secret: [u8], counter: u64, mut out: [u8]) requires out.len() >= 5u64 {
+    let code: u32 = hotp_truncate_zero_alloc(secret, counter, .Sha1)
+    for i: u64 in 0u64..5u64 {
+        let idx: u64 = (code % 26u32).to_u64()
+        out[i] = STEAM_CHARS[idx]
+        code = code / 26u32
+    }
+}
+
+/// Writes a 5-character Steam Guard TOTP code for `(secret, counter)` directly into `out[0..5]`
+/// without heap allocation, returning `5`.
+pub fn steam_generate_counter_into(secret: [u8], counter: u64, mut out: [u8]) -> u64 fails { OtpError } {
+    if out.len() < 5u64 {
+        fail .BufferTooSmall { needed: 5u64, provided: out.len() }
+    }
+    write_steam_code_unchecked(secret, counter, mut out)
+    5u64
+}
+
+/// Writes a 5-character Steam Guard TOTP code at `unix_time` directly into `out[0..5]`
+/// without heap allocation, returning `5`.
+pub fn steam_generate_into(secret: [u8], unix_time: u64, mut out: [u8]) -> u64 fails { OtpError } {
+    steam_generate_counter_into(secret, unix_time / STEAM_STEP, mut out)?
+}
+
+/// Generates a 5-character Steam Guard TOTP code at `unix_time` (30-second step, HMAC-SHA-1).
+pub fn steam_generate_at(secret: [u8], unix_time: u64) -> str {
+    let buf: [u8; 8] = [0u8; 8]
+    write_steam_code_unchecked(secret, unix_time / STEAM_STEP, mut buf)
+    let out: str = ""
+    for i: u64 in 0u64..5u64 {
+        std.text.push_byte(mut out, buf[i] & 127u8)
+    }
+    std.mem.volatile_zero(mut buf)
+    out
+}
+
+/// Verifies a 5-character Steam Guard `token` at `unix_time` across `[step - skew ..= step + skew]`
+/// in constant time without short-circuiting, returning the signed step delta in `-skew..=+skew`.
+pub fn steam_verify_at_step(secret: [u8], token: str, unix_time: u64, skew: u16) -> Option<i64> {
+    let tok_bytes: [u8] = token
+    if tok_bytes.len() != 5u64 {
+        return .None
+    }
+    let origin: u64 = unix_time / STEAM_STEP
+    let skew64: u64 = skew.to_u64()
+    let start: u64 = if origin >= skew64 { origin - skew64 } else { 0u64 }
+    let end: u64 = if std.u64.MAX - origin >= skew64 { origin + skew64 } else { std.u64.MAX }
+    let span: u64 = end - start
+
+    let exp_buf: [u8; 8] = [0u8; 8]
+    let found: u64 = 0u64.black_box()
+    let matched_step: u64 = 0u64
+
+    for off: u64 in 0u64..=span {
+        let s: u64 = start + off
+        write_steam_code_unchecked(secret, s, mut exp_buf)
+        let eq_bit: u64 = ct_eq_bytes_bit(tok_bytes, exp_buf[0u64..5u64])
+        let first: u64 = eq_bit & (1u64 ^ found)
+        matched_step = std.crypto.ct_select_u64(first, s, matched_step)
+        found = found | eq_bit
+    }
+    std.mem.volatile_zero(mut exp_buf)
+    if found == 1u64 {
+        let delta: i64 = if matched_step >= origin {
+            (matched_step - origin).to_i64()
+        } else {
+            -((origin - matched_step).to_i64())
+        }
+        .Some(delta)
+    } else {
+        .None
+    }
+}
+
+/// Verifies a 5-character Steam Guard `token` at `unix_time` across `[step - skew ..= step + skew]`
+/// in constant time without short-circuiting.
+pub fn steam_verify_at(secret: [u8], token: str, unix_time: u64, skew: u16) -> bool {
+    steam_verify_at_step(secret, token, unix_time, skew).is_some()
+}
+
+/// Steam Guard TOTP authenticator configuration.
+@derive(Eq, Show)
+pub struct SteamGuard {
+    /// Shared secret bytes.
+    pub secret: Secret
+    /// Allowed time-step skew in both directions (default `1`).
+    pub skew: u16
+    /// Steam account name (must not contain `:` for URI export).
+    pub account_name: str
+}
+
+/// Constructs a `SteamGuard` instance (`skew` defaults to caller value; enforces non-empty secret).
+pub fn SteamGuard.new(move secret: Secret, skew: u16, move account_name: str) -> SteamGuard fails { OtpError } {
+    if secret.is_empty() {
+        fail .Empty
+    }
+    if !account_name.is_empty() && contains_colon(account_name) {
+        fail .InvalidAccountName
+    }
+    SteamGuard { secret, skew, account_name }
+}
+
+/// Generates the 5-character Steam Guard code at `unix_time`.
+pub fn SteamGuard.generate_at(sg: SteamGuard, unix_time: u64) -> str {
+    steam_generate_at(sg.secret.as_bytes(), unix_time)
+}
+
+/// Verifies `token` at `unix_time` in constant time across `[-skew..=+skew]`.
+pub fn SteamGuard.verify_at(sg: SteamGuard, token: str, unix_time: u64) -> bool {
+    steam_verify_at(sg.secret.as_bytes(), token, unix_time, sg.skew)
+}
+
+/// Verifies `token` at `unix_time` in constant time, returning the signed step delta in `-skew..=+skew`.
+pub fn SteamGuard.verify_at_step(sg: SteamGuard, token: str, unix_time: u64) -> Option<i64> {
+    steam_verify_at_step(sg.secret.as_bytes(), token, unix_time, sg.skew)
+}
+
+/// Remaining seconds (`1..=30`) for the current Steam Guard code at `unix_time`.
+pub fn SteamGuard.ttl_at(sg: SteamGuard, unix_time: u64) -> u64 {
+    let _ = sg
+    STEAM_STEP - (unix_time % STEAM_STEP)
+}
+
+/// Unix timestamp of the next 30-second Steam Guard step after `unix_time`.
+pub fn SteamGuard.next_step_at(sg: SteamGuard, unix_time: u64) -> u64 {
+    let _ = sg
+    ((unix_time / STEAM_STEP) + 1u64) * STEAM_STEP
+}

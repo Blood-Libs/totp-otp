@@ -1,0 +1,381 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for Base32 validators, HOTP/TOTP numeric
+/// cores, Steam Guard, and SHA-256 recovery verification, plus `std.Tape` property & fuzz suites.
+namespace totp_otp
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_base32_hotp_totp_happy() -> bool fails { OtpError } {
+    // 1. Base32 zero-alloc validators (lenient & strict) + stack decode/encode
+    let ok_b32_1: bool = is_valid_base32_secret("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    let ok_b32_2: bool = is_valid_base32_secret("  gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq  ")
+    let ok_b32_strict: bool = is_valid_base32_secret_strict("KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ", 128u64)
+    let raw_buf: [u8; 32] = [0u8; 32]
+    let dec_n: u64 = base32_decode_into("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", true, mut raw_buf)?
+    let enc_buf: [u8; 64] = [0u8; 64]
+    let enc_n: u64 = base32_encode_into(raw_buf[0u64..dec_n], false, mut enc_buf)?
+
+    // 2. HOTP & TOTP zero-alloc numeric cores across SHA-1, SHA-256, SHA-512
+    let key1: [u8] = "12345678901234567890"
+    let key256: [u8] = "12345678901234567890123456789012"
+    let key512: [u8] = "1234567890123456789012345678901234567890123456789012345678901234"
+    let h0: u32 = hotp_u32_zero_alloc(key1, 0u64, 6u8, .Sha1)?
+    let h9: u32 = hotp_code(key1, 9u64, 6u8, .Sha1)?
+    let t1: u32 = totp_u32_zero_alloc(key1, 59u64, 30u64, 8u8, .Sha1)?
+    let t256: u32 = totp_u32_zero_alloc(key256, 1234567890u64, 30u64, 8u8, .Sha256)?
+    let t512: u32 = totp_u32_zero_alloc(key512, 20000000000u64, 30u64, 8u8, .Sha512)?
+
+    // 3. Stack digit formatting & parsing
+    let dig_buf: [u8; 8] = [0u8; 8]
+    let dn: u64 = format_otp_digits_into(t1, 8u8, mut dig_buf)?
+    let parsed_d: Option<u32> = parse_otp_digits("07081804", 8u8)
+
+    // 4. Steam Guard stack generate & constant-time verify
+    let steam_buf: [u8; 5] = [0u8; 5]
+    let sn: u64 = steam_generate_into(key1, 59u64, mut steam_buf)?
+    let steam_ok: bool = steam_verify_at(key1, "PV9M4", 59u64, 1u16)
+    let steam_delta: Option<i64> = steam_verify_at_step(key1, "PV9M4", 59u64, 1u16)
+
+    // 5. Recovery code zero-alloc validation & SHA-256 constant-time verify
+    let rec_ok: bool = is_valid_recovery_code("abcd 1234")
+    let rec_hash: [u8; 32] = hash_recovery_code("ABCD-1234")?
+    let rec_ver: bool = verify_recovery_code_hash("ab-cd-12-34", rec_hash)
+    let rec_hex_ver: bool = verify_recovery_code_hash_hex("abcd1234", "01ce39a48e5f5e14ef4a9074f5dfce4eea6d27d766ce554f6a9f92cf078e936b")
+
+    ok_b32_1
+        && ok_b32_2
+        && ok_b32_strict
+        && dec_n == 20u64
+        && enc_n == 32u64
+        && h0 == 755224u32
+        && h9 == 520489u32
+        && t1 == 94287082u32
+        && t256 == 91819424u32
+        && t512 == 47863826u32
+        && dn == 8u64
+        && parsed_d == .Some(7081804u32)
+        && sn == 5u64
+        && steam_ok
+        && steam_delta == .Some(0i64)
+        && rec_ok
+        && rec_ver
+        && rec_hex_ver
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> bool {
+    let key: [u8] = "12345678901234567890"
+    let b1: bool = !is_valid_base32_secret("")
+    let b2: bool = !is_valid_base32_secret("INVALID0189")
+    let b3: bool = !is_valid_base32_secret_strict("MZ======", 8u64)
+    let b4: bool = !is_valid_base32_secret_strict("JBSWY3DPEHPK3PXP", 128u64)
+    let e1: Result<u32, OtpError> = try hotp_u32_zero_alloc(key, 0u64, 0u8, .Sha1)
+    let e2: Result<u32, OtpError> = try hotp_u32_zero_alloc(key, 0u64, 10u8, .Sha1)
+    let e3: Result<u32, OtpError> = try totp_u32_zero_alloc(key, 59u64, 0u64, 6u8, .Sha1)
+    let bad_steam: bool = !steam_verify_at(key, "AAAAA", 59u64, 1u16)
+    let bad_rec: bool = !is_valid_recovery_code("BAD!")
+    let bad_rec_v: bool = !verify_recovery_code_hash_hex("ABCD-1234", "0000000000000000000000000000000000000000000000000000000000000000")
+
+    b1 && b2 && b3 && b4 && e1.is_err() && e2.is_err() && e3.is_err() && bad_steam && bad_rec && bad_rec_v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_verify_windows(totp: Totp, hotp: Hotp) -> bool {
+    let ok_t1: bool = totp.verify_at("659761", 1000u64)
+    let ok_t2: bool = totp.verify_at_step("174269", 1000u64) == .Some(-1i64)
+    let ok_t3: bool = totp.verify_at_step("260393", 1000u64) == .Some(1i64)
+    let bad_t: bool = !totp.verify_at("000000", 1000u64)
+    let ok_h1: bool = hotp.verify("969429", 0u64, 5u64) == .Some(4u64)
+    let bad_h: bool = hotp.verify("000000", 0u64, 5u64) == .None
+    ok_t1 && ok_t2 && ok_t3 && bad_t && ok_h1 && bad_h
+}
+
+test "budget: Base32 validators, hotp_u32, totp_u32, Steam Guard, verify windows, and recovery verify run with 0 heap allocs" {
+    assert zero_alloc_base32_hotp_totp_happy()?
+    assert zero_alloc_error_paths()
+    let totp: Totp = Totp.new(.Sha1, 6u8, 1u16, 1u64, Secret.from_bytes("TestSecretSuperSecret"), .None, "")?
+    let hotp: Hotp = Hotp.default_with_secret(Secret.from_bytes("12345678901234567890"))?
+    assert zero_alloc_verify_windows(totp, hotp)
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_bytes(mut t: std.Tape, min_len: u64, max_extra: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_text(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_algorithm(mut t: std.Tape) -> Algorithm {
+    match t.pick(3u64) {
+        0u64 => .Sha1,
+        1u64 => .Sha256,
+        _ => .Sha512,
+    }
+}
+
+// --- Property & Fuzz Tests ---
+
+test "property: Base32 encode/decode round-trip (strict, padded, grouped, lenient) + validator parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 1u64, 48u64)
+        let unpadded: str = base32_encode(raw, false)
+        let padded: str = base32_encode(raw, true)
+
+        assert is_valid_base32_secret(unpadded)
+        assert is_valid_base32_secret(padded)
+        assert is_valid_base32_secret_strict(unpadded, raw.len() * 8u64)
+        assert is_valid_base32_secret_strict(padded, raw.len() * 8u64)
+        assert !is_valid_base32_secret_strict(unpadded, raw.len() * 8u64 + 1u64)
+
+        assert base32_decode_strict(unpadded)? == raw
+        assert base32_decode_strict(padded)? == raw
+        assert base32_decode_lenient(unpadded)? == raw
+        assert base32_decode_lenient(padded)? == raw
+
+        let sec: Secret = Secret.from_bytes(raw)
+        let grouped: str = sec.to_base32_grouped(4u64)
+        assert is_valid_base32_secret(grouped)
+        assert Secret.from_base32(grouped)? == sec
+    }
+}
+
+test "property: TOTP & HOTP generate_at -> verify_at / verify_at_step with skew + Steam Guard" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 16u64, 32u64)
+        let alg: Algorithm = draw_algorithm(mut t)
+        let digits: u8 = (6u64 + t.pick(3u64)).to_u8()
+        let skew: u16 = t.pick(4u64).to_u16()
+        let step: u64 = 15u64 + t.pick(46u64)
+        // Pick unix_time comfortably above (skew + 2) * step so negative offsets stay valid
+        let base_step: u64 = 10u64 + t.pick(1000000u64)
+        let unix_time: u64 = base_step * step + t.pick(step)
+
+        let totp: Totp = Totp.new(alg, digits, skew, step, Secret.from_bytes(raw), .Some("PropTest"), "user@example.com")?
+        let cur_code: str = totp.generate_at(unix_time)?
+        assert cur_code.len() == digits.to_u64()
+        assert totp.verify_at(cur_code, unix_time)
+        assert totp.verify_at_step(cur_code, unix_time) == .Some(0i64)
+        assert totp.ttl_at(unix_time)? >= 1u64 && totp.ttl_at(unix_time)? <= step
+        assert totp.next_step_at(unix_time)? == (base_step + 1u64) * step
+
+        // Every offset within [-skew ..= +skew] verifies
+        let sk64: u64 = skew.to_u64()
+        for off: u64 in 0u64..=(2u64 * sk64) {
+            let target_step: u64 = base_step - sk64 + off
+            let target_tok: str = totp.generate_at(target_step * step)?
+            assert totp.verify_at(target_tok, unix_time)
+            assert totp.verify_at_step(target_tok, unix_time).is_some()
+        }
+
+        // HOTP generate -> verify resync
+        let counter: u64 = t.pick(10000u64)
+        let look: u64 = t.pick(5u64)
+        let hotp: Hotp = Hotp.new(Secret.from_bytes(raw), digits, alg, counter)?
+        let target_c: u64 = counter + t.pick(look + 1u64)
+        let h_tok: str = hotp.generate(target_c)?
+        let resync: Option<u64> = hotp.verify(h_tok, counter, look)
+        assert resync.is_some()
+
+        // Steam Guard generate -> verify_at_step
+        let sg_tok: str = steam_generate_at(raw, unix_time)
+        assert sg_tok.len() == 5u64
+        assert steam_verify_at(raw, sg_tok, unix_time, skew)
+        assert steam_verify_at_step(raw, sg_tok, unix_time, skew) == .Some(0i64)
+    }
+}
+
+test "property: otpauth:// canonical lossless round-trip (TOTP, HOTP, Steam, spaces, +, %)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Deliberately exclude ':' from issuer/account alphabet (forbidden by Key URI spec)
+    let label_alpha: [u8] = "abcXYZ012 +-._~@%/"
+
+    for _ in 0u64..30u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 10u64, 24u64)
+        let kind: u64 = t.pick(3u64)
+        let account_name: str = "u${draw_text(mut t, label_alpha, 0u64, 16u64)}"
+        let has_issuer: bool = t.pick(2u64) == 1u64
+
+        let u: OtpAuthUri = if kind == 0u64 {
+            let issuer: Option<str> = if has_issuer { .Some("I${draw_text(mut t, label_alpha, 0u64, 12u64)}") } else { .None }
+            OtpAuthUri {
+                otp_type: .Totp,
+                issuer,
+                account_name,
+                secret: Secret.from_bytes(raw),
+                algorithm: draw_algorithm(mut t),
+                digits: (6u64 + t.pick(3u64)).to_u8(),
+                period: .Some(15u64 + t.pick(105u64)),
+                counter: .None,
+            }
+        } else if kind == 1u64 {
+            let issuer: Option<str> = if has_issuer { .Some("I${draw_text(mut t, label_alpha, 0u64, 12u64)}") } else { .None }
+            OtpAuthUri {
+                otp_type: .Hotp,
+                issuer,
+                account_name,
+                secret: Secret.from_bytes(raw),
+                algorithm: draw_algorithm(mut t),
+                digits: (6u64 + t.pick(3u64)).to_u8(),
+                period: .None,
+                counter: .Some(t.pick(1000000u64)),
+            }
+        } else {
+            OtpAuthUri {
+                otp_type: .Steam,
+                issuer: .Some("Steam"),
+                account_name,
+                secret: Secret.from_bytes(raw),
+                algorithm: .Sha1,
+                digits: 5u8,
+                period: .Some(30u64),
+                counter: .None,
+            }
+        }
+
+        let wire: str = u.to_otpauth_uri()?
+        let reparsed: OtpAuthUri = parse_otpauth_uri(wire)?
+        assert reparsed == u
+        assert reparsed.to_otpauth_uri()? == wire
+    }
+}
+
+test "property: otpauth-migration:// multi-account lossless Protobuf + Base64 + URI round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let text_alpha: [u8] = "abcXYZ012 @._-+:/"
+
+    for _ in 0u64..24u64 {
+        let count: u64 = t.pick(5u64)
+        let items: Vec<OtpParameters> = Vec.with_capacity<OtpParameters>(count)
+        for _ in 0u64..count {
+            let sec: Vec<u8> = draw_bytes(mut t, 1u64, 32u64)
+            let name: str = draw_text(mut t, text_alpha, 1u64, 18u64)
+            let issuer: str = draw_text(mut t, text_alpha, 0u64, 12u64)
+            let alg: MigrationAlgorithm = match t.pick(5u64) {
+                0u64 => .Unspecified,
+                1u64 => .Sha1,
+                2u64 => .Sha256,
+                3u64 => .Sha512,
+                _ => .Md5,
+            }
+            let dig: MigrationDigits = match t.pick(3u64) {
+                0u64 => .Unspecified,
+                1u64 => .Six,
+                _ => .Eight,
+            }
+            let typ: MigrationOtpType = match t.pick(3u64) {
+                0u64 => .Unspecified,
+                1u64 => .Hotp,
+                _ => .Totp,
+            }
+            let raw_c: i64 = if t.pick(3u64) == 0u64 {
+                -(t.pick(100000u64).to_i64())
+            } else {
+                t.pick(1000000000u64).to_i64()
+            }
+            items.push(OtpParameters {
+                secret: Secret.from_vec(move sec),
+                name,
+                issuer,
+                algorithm: alg,
+                digits: dig,
+                otp_type: typ,
+                counter: raw_c,
+            })
+        }
+        let batch_id_raw: i32 = if t.pick(2u64) == 0u64 {
+            -(t.pick(1000000000u64).to_i32())
+        } else {
+            t.pick(1000000000u64).to_i32()
+        }
+        let payload: MigrationPayload = MigrationPayload {
+            otp_parameters: items,
+            version: (1u64 + t.pick(3u64)).to_i32(),
+            batch_size: (1u64 + t.pick(5u64)).to_i32(),
+            batch_index: t.pick(5u64).to_i32(),
+            batch_id: batch_id_raw,
+        }
+        let uri: str = encode_migration_uri(payload)
+        let reparsed: MigrationPayload = parse_migration_uri(uri)?
+        assert reparsed == payload
+        assert encode_migration_uri(reparsed) == uri
+    }
+}
+
+test "property: recovery code entropy formatting, normalization, and batch SHA-256 verification" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let codes: Vec<str> = Vec.with_capacity<str>(4u64)
+        let hashes: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(4u64)
+        for _ in 0u64..4u64 {
+            let ent: Vec<u8> = draw_bytes(mut t, 5u64, 4u64)
+            let code: str = format_recovery_code_from_bytes(ent)?
+            assert is_valid_recovery_code(code)
+            assert normalize_recovery_code(code)? == code
+            let h: [u8; 32] = hash_recovery_code(code)?
+            assert verify_recovery_code_hash(code, h)
+            codes.push(code)
+            hashes.push(h)
+        }
+        let batch_txt: str = format_recovery_code_batch(codes)?
+        assert parse_recovery_code_batch(batch_txt)? == codes
+        let pick_idx: u64 = t.pick(4u64)
+        assert verify_recovery_code_in_batch(codes[pick_idx], hashes).is_some()
+    }
+}
+
+test "fuzz: arbitrary bytes and UTF-8 strings never trap in any parser or verifier" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dummy_secret: Secret = Secret.from_bytes("12345678901234567890")
+    let dummy_totp: Totp = Totp.sha1_default(dummy_secret.clone(), .Some("Fuzz"), "u")?
+    let dummy_hotp: Hotp = Hotp.default_with_secret(dummy_secret.clone())?
+    let dummy_hash: [u8; 32] = [0u8; 32]
+
+    for _ in 0u64..60u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 0u64, 96u64)
+
+        // Binary parsers: raw Base32 bytes and raw Protobuf bytes
+        let _ = is_valid_base32_secret_bytes(raw, false, 8u64)
+        let _ = is_valid_base32_secret_bytes(raw, true, 128u64)
+        let stack_out: [u8; 128] = [0u8; 128]
+        let _ = try base32_decode_into(raw, false, mut stack_out)
+        let _ = try base32_decode_into(raw, true, mut stack_out)
+        let _ = try decode_migration_protobuf(raw)
+
+        // Valid UTF-8 string fuzzing across every string parser and verifier
+        let s: str = std.text.from_utf8_lossy(raw)
+        let _ = is_valid_base32_secret(s)
+        let _ = is_valid_base32_secret_strict(s, 128u64)
+        let _ = try base32_decode_strict(s)
+        let _ = try base32_decode_lenient(s)
+        let _ = try Secret.from_base32(s)
+        let _ = try Secret.from_hex(s)
+        let _ = try parse_otpauth_uri(s)
+        let _ = try parse_otpauth_uri("otpauth://totp/${s}")
+        let _ = try parse_migration_uri(s)
+        let _ = try parse_migration_uri("otpauth-migration://offline?data=${s}")
+        let _ = is_valid_recovery_code(s)
+        let _ = try normalize_recovery_code(s)
+        let _ = try parse_recovery_code_batch(s)
+        let _ = verify_recovery_code_hash(s, dummy_hash)
+        let _ = verify_recovery_code_hash_hex(s, s)
+        let _ = dummy_totp.verify_at(s, 1234567890u64)
+        let _ = dummy_totp.verify_at_step(s, 1234567890u64)
+        let _ = dummy_hotp.verify(s, 0u64, 2u64)
+        let _ = steam_verify_at(dummy_secret.as_bytes(), s, 1234567890u64, 1u16)
+    }
+}

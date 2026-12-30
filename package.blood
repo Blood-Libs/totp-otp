@@ -1,0 +1,11 @@
+/// Pure Blood RFC 4226 HOTP, RFC 6238 TOTP, RFC 4648 Base32 secret codec, Steam Guard TOTP,
+/// `otpauth://` Key URI parser/formatter, Google Authenticator `otpauth-migration://` native
+/// Protobuf codec, and SHA-256 recovery/backup codes.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding
+/// `wasm32-unknown-unknown` compatible.
+Package {
+    name: "totp_otp"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
