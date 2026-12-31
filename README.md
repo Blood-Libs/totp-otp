@@ -1,5 +1,9 @@
 # `totp_otp`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/totp-otp@v0.2.0 --name totp_otp` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` implementation of **RFC 4226 HOTP**, **RFC 6238 TOTP**, **RFC 4648 Base32 secret codecs**, **Steam Guard TOTP**, **`otpauth://` Key URI parsing/formatting**, **Google Authenticator `otpauth-migration://` native Protobuf import/export**, and **SHA-256 recovery/backup codes**.
 
 - **Absolute purity (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std.crypto` & `std.enc` only).
@@ -11,7 +15,7 @@ Pure Blood `v0.0.26` implementation of **RFC 4226 HOTP**, **RFC 6238 TOTP**, **R
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/totp-otp@v0.1.0
+blood pkg add github:Blood-Libs/totp-otp@v0.2.0
 ```
 
 ## Quick Examples
@@ -122,6 +126,27 @@ assert batch.len() == 3u64
 - **Replay Protection Responsibility:** Per RFC 6238 §5.2, each TOTP code should only be accepted once. Use `Totp.verify_at_counter` or `Totp.verify_at_step` and persist the last accepted step number per user in your application store, rejecting any code whose matched step is `<= last_accepted_step`.
 - **SHA-1 Compatibility:** While `Sha256` and `Sha512` are fully supported per RFC 6238, several mobile authenticator apps silently ignore non-`SHA1` `algorithm` parameters in `otpauth://` URIs. Prefer `Algorithm.Sha1` when interoperating with unknown third-party authenticator apps.
 - **Unaudited Pre-Alpha Crypto:** Blood `std.crypto` is pre-alpha and unaudited; evaluate accordingly before production security deployments.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `totp-rs` 6.0.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4107758072849902304`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 83-totp-otp Benchmark Workload (RFC 6238 TOTP & `otpauth://` Key URI Parse + Generation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.582 ms/call | 0.961 ms/call | **Blood 1.65× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1864 KiB | 2224 KiB | -16% |
+| **Native ELF binary** (stripped release) | 291.7 KiB | 579.7 KiB | -50% |
+| **Release build time** (cold) | 2.8s | 7.5s | 2.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.328 ms/call | 1.814 ms/call | **Blood 1.37× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 160.9 KiB / **47.2 KiB** | 277.5 KiB / 100.7 KiB | -53% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 92.9 KiB / **35.3 KiB** | 215.0 KiB / 92.7 KiB | -62% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (1.29s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.65× faster natively** (`0.582 ms` vs `0.961 ms`) and **Blood is 1.37× faster in WASM32** (-62% `Oz` gz), with `0 unsafe`, `caps: []`, -50% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
