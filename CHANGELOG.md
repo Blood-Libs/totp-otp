@@ -2,6 +2,19 @@
 
 All notable changes to `totp_otp` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Precomputed HMAC `ipad`/`opad` state caching (`secret.blood`, `otp.blood`, `uri.blood`):**
+  - Cached pre-hashed `std.crypto.Sha1` pair, `std.crypto.HmacSha256`, and `std.crypto.HmacSha512` states inside `Secret` upon `Totp`/`Hotp` construction, cutting per-token SHA block compressions in half (2 instead of 4) while preserving hardware SHA-NI/SHA-512 acceleration and DSE-proof `Secret.wipe`.
+  - Used SIMD `u8x16` block XOR when deriving the SHA-1 `ipad`/`opad` key blocks.
+- **Zero-allocation SSO OTP digit formatting (`otp.blood`, `steam.blood`):**
+  - Replaced byte-by-byte `std.text.push_byte` loops with a 200-byte two-digit decimal lookup table (`DEC_PAIRS`) writing directly into a stack `[u8; 8]` buffer and materializing an inline SSO `str` via `std.bytes.to_str_ascii` (0 heap allocations).
+  - Eliminated redundant `% POW10` divisions and duplicate digit checks on `Totp.generate_at`, `Hotp.generate`, `totp_str`, and `hotp_str`.
+- **Single-pass unrolled Base32 decoding & zero-alloc `otpauth://` query parsing (`secret.blood`, `uri.blood`):**
+  - Replaced the 3-pass Base32 decode path (`scan` + `scan` + `decode` + zero-fill) with a single-pass stack-buffered decoder unrolling 8-symbol → 5-byte quanta directly into `[u8; 65]`.
+  - Switched URI delimiter scanning to SIMD `std.bytes.find_byte`, added a query-wide `%`/`+` fast check to parse unescaped keys/values (`secret`, `issuer`, `algorithm`, `digits`, `period`, `counter`) directly from `[u8]` slices with zero intermediate `str` allocations, and avoided redundant re-validation in `Totp.from_otpauth_uri`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

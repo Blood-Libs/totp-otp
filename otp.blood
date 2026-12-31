@@ -36,33 +36,52 @@ pub fn Algorithm.digest_len(alg: Algorithm) -> u64 {
 }
 
 /// Case-insensitive equality helper for short ASCII strings with zero allocations.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn eq_ascii_ignore_case(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
+    let n: u64 = a.len()
+    if n != b.len() {
         return false
     }
-    for i: u64 in 0u64..a.len() {
-        let ca: u8 = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
-        let cb: u8 = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
         if ca != cb {
-            return false
+            let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca | 0x20u8 } else { ca }
+            let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb | 0x20u8 } else { cb }
+            if la != lb {
+                return false
+            }
         }
+        i += 1u64
     }
     true
+}
+
+/// Fast-path ASCII algorithm byte slice parser (`SHA1`, `SHA256`, `SHA512`, case-insensitive).
+@inline
+priv fn parse_algorithm_bytes(raw: [u8]) -> Algorithm fails { OtpError } {
+    let n: u64 = raw.len()
+    if n == 4u64 && eq_ascii_ignore_case(raw, "sha1") {
+        .Sha1
+    } else if n == 6u64 {
+        if eq_ascii_ignore_case(raw, "sha256") {
+            .Sha256
+        } else if eq_ascii_ignore_case(raw, "sha512") {
+            .Sha512
+        } else {
+            fail .InvalidAlgorithm
+        }
+    } else {
+        fail .InvalidAlgorithm
+    }
 }
 
 /// Parses an algorithm name (`"SHA1"`, `"SHA256"`, `"SHA512"`, case-insensitive).
 pub fn Algorithm.from_str(name: str) -> Algorithm fails { OtpError } {
     let raw: [u8] = name
-    if eq_ascii_ignore_case(raw, "sha1") {
-        .Sha1
-    } else if eq_ascii_ignore_case(raw, "sha256") {
-        .Sha256
-    } else if eq_ascii_ignore_case(raw, "sha512") {
-        .Sha512
-    } else {
-        fail .InvalidAlgorithm
-    }
+    parse_algorithm_bytes(raw)?
 }
 
 /// Powers of 10 from `10^0` through `10^9` (fits in `u32`).
@@ -79,24 +98,29 @@ priv const POW10: [u32; 10] = [
     1000000000u32,
 ]
 
+/// Two-digit ASCII lookup table (`00`..`99`) for division-minimized OTP digit formatting.
+priv const DEC_PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
 /// Encodes a 64-bit counter in big-endian byte order onto a stack buffer (RFC 4226 §5.1).
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn encode_counter_be(counter: u64) -> [u8; 8] {
     [
-        ((counter >> 56u64) & 0xffu64).to_u8(),
-        ((counter >> 48u64) & 0xffu64).to_u8(),
-        ((counter >> 40u64) & 0xffu64).to_u8(),
-        ((counter >> 32u64) & 0xffu64).to_u8(),
-        ((counter >> 24u64) & 0xffu64).to_u8(),
-        ((counter >> 16u64) & 0xffu64).to_u8(),
-        ((counter >> 8u64) & 0xffu64).to_u8(),
-        (counter & 0xffu64).to_u8(),
+        (counter >> 56u64).to_u8(),
+        (counter >> 48u64).to_u8(),
+        (counter >> 40u64).to_u8(),
+        (counter >> 32u64).to_u8(),
+        (counter >> 24u64).to_u8(),
+        (counter >> 16u64).to_u8(),
+        (counter >> 8u64).to_u8(),
+        counter.to_u8(),
     ]
 }
 
 /// Performs RFC 4226 §5.3 dynamic truncation over `digest[0..digest_len]`, returning the 31-bit
 /// unsigned binary code (`0..=0x7FFF_FFFF`).
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn dynamic_truncate(digest: [u8], digest_len: u64) -> u32
     requires digest_len >= 20u64 && digest_len <= digest.len()
 {
@@ -107,28 +131,96 @@ priv fn dynamic_truncate(digest: [u8], digest_len: u64) -> u32
         | digest[offset + 3u64].to_u32()
 }
 
+/// Computes the raw 31-bit RFC 4226 §5.3 dynamically truncated HMAC code using `secret`'s
+/// precomputed ipad/opad state when available (2 SHA compressions instead of 4), falling back
+/// to oneshot `std.crypto.hmac_sha*_into` if constructed without a cached state.
+@inline
+priv fn hotp_truncate_secret(secret: Secret, counter: u64, alg: Algorithm) -> u32 {
+    let msg: [u8; 8] = encode_counter_be(counter)
+    match alg {
+        .Sha1 => {
+            if secret.hmac is .Sha1 { inner, outer } {
+                let in_h: std.crypto.Sha1 = inner
+                in_h.update(msg)
+                let inner_dig: [u8; 20] = [0u8; 20]
+                in_h.finish_into_wipe(mut inner_dig)
+                let out_h: std.crypto.Sha1 = outer
+                out_h.update(inner_dig)
+                let digest: [u8; 20] = [0u8; 20]
+                out_h.finish_into_wipe(mut digest)
+                let code31: u32 = dynamic_truncate(digest, 20u64)
+                std.mem.volatile_zero(mut inner_dig)
+                std.mem.volatile_zero(mut digest)
+                return code31
+            }
+            let digest: [u8; 20] = [0u8; 20]
+            std.crypto.hmac_sha1_into(secret.as_bytes(), msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 20u64)
+            std.mem.volatile_zero(mut digest)
+            code31
+        },
+        .Sha256 => {
+            if secret.hmac is .Sha256(base) {
+                let m: std.crypto.HmacSha256 = base.fork()
+                m.update(msg)
+                let digest: [u8; 32] = [0u8; 32]
+                m.finish_into_wipe(mut digest)
+                let code31: u32 = dynamic_truncate(digest, 32u64)
+                std.mem.volatile_zero(mut digest)
+                return code31
+            }
+            let digest: [u8; 32] = [0u8; 32]
+            std.crypto.hmac_sha256_into(secret.as_bytes(), msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 32u64)
+            std.mem.volatile_zero(mut digest)
+            code31
+        },
+        .Sha512 => {
+            if secret.hmac is .Sha512(base) {
+                let m: std.crypto.HmacSha512 = base.fork()
+                m.update(msg)
+                let digest: [u8; 64] = [0u8; 64]
+                m.finish_into_wipe(mut digest)
+                let code31: u32 = dynamic_truncate(digest, 64u64)
+                std.mem.volatile_zero(mut digest)
+                return code31
+            }
+            let digest: [u8; 64] = [0u8; 64]
+            std.crypto.hmac_sha512_into(secret.as_bytes(), msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 64u64)
+            std.mem.volatile_zero(mut digest)
+            code31
+        },
+    }
+}
+
 /// Computes the raw 31-bit RFC 4226 §5.3 dynamically truncated HMAC code for `(secret, counter, alg)`
 /// using only stack buffers (zero heap allocations) and volatile-zeroing the HMAC digest before return.
 pub fn hotp_truncate_zero_alloc(secret: [u8], counter: u64, alg: Algorithm) -> u32 {
     let msg: [u8; 8] = encode_counter_be(counter)
-    let digest: [u8; 64] = [0u8; 64]
-    let dlen: u64 = match alg {
+    match alg {
         .Sha1 => {
-            std.crypto.hmac_sha1_into(secret, msg, mut digest[0u64..20u64])
-            20u64
+            let digest: [u8; 20] = [0u8; 20]
+            std.crypto.hmac_sha1_into(secret, msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 20u64)
+            std.mem.volatile_zero(mut digest)
+            code31
         },
         .Sha256 => {
-            std.crypto.hmac_sha256_into(secret, msg, mut digest[0u64..32u64])
-            32u64
+            let digest: [u8; 32] = [0u8; 32]
+            std.crypto.hmac_sha256_into(secret, msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 32u64)
+            std.mem.volatile_zero(mut digest)
+            code31
         },
         .Sha512 => {
-            std.crypto.hmac_sha512_into(secret, msg, mut digest[0u64..64u64])
-            64u64
+            let digest: [u8; 64] = [0u8; 64]
+            std.crypto.hmac_sha512_into(secret, msg, mut digest)
+            let code31: u32 = dynamic_truncate(digest, 64u64)
+            std.mem.volatile_zero(mut digest)
+            code31
         },
     }
-    let code31: u32 = dynamic_truncate(digest, dlen)
-    std.mem.volatile_zero(mut digest)
-    code31
 }
 
 /// Zero-allocation RFC 4226 HOTP numeric calculation returning a code in `0..10^digits`.
@@ -161,19 +253,89 @@ pub fn totp_code(secret: [u8], unix_time: u64, step: u64, digits: u8, alg: Algor
 }
 
 /// Infalible internal helper writing exactly `digits` (`1..=9`) zero-padded ASCII decimal bytes
-/// into `out[0..digits]` without heap allocation.
+/// into `out[0..digits]` without heap allocation, using two-digit LUT pairs.
 @inline
+@overflow(wrap)
 priv fn write_otp_digits_unchecked(code: u32, digits: u8, mut out: [u8])
     requires digits >= 1u8 && digits <= 9u8 && out.len() >= digits.to_u64()
 {
+    if digits == 6u8 {
+        let v: u32 = code % 1_000_000u32
+        let p0: u64 = (v / 10_000u32).to_u64()
+        let rem: u32 = v - p0.to_u32() * 10_000u32
+        let p1: u64 = (rem / 100u32).to_u64()
+        let p2: u64 = (rem - p1.to_u32() * 100u32).to_u64()
+        out[0u64] = DEC_PAIRS[p0 * 2u64]
+        out[1u64] = DEC_PAIRS[p0 * 2u64 + 1u64]
+        out[2u64] = DEC_PAIRS[p1 * 2u64]
+        out[3u64] = DEC_PAIRS[p1 * 2u64 + 1u64]
+        out[4u64] = DEC_PAIRS[p2 * 2u64]
+        out[5u64] = DEC_PAIRS[p2 * 2u64 + 1u64]
+        return
+    }
+    if digits == 8u8 {
+        let v: u32 = code % 100_000_000u32
+        let hi: u32 = v / 10_000u32
+        let lo: u32 = v - hi * 10_000u32
+        let p0: u64 = (hi / 100u32).to_u64()
+        let p1: u64 = (hi - p0.to_u32() * 100u32).to_u64()
+        let p2: u64 = (lo / 100u32).to_u64()
+        let p3: u64 = (lo - p2.to_u32() * 100u32).to_u64()
+        out[0u64] = DEC_PAIRS[p0 * 2u64]
+        out[1u64] = DEC_PAIRS[p0 * 2u64 + 1u64]
+        out[2u64] = DEC_PAIRS[p1 * 2u64]
+        out[3u64] = DEC_PAIRS[p1 * 2u64 + 1u64]
+        out[4u64] = DEC_PAIRS[p2 * 2u64]
+        out[5u64] = DEC_PAIRS[p2 * 2u64 + 1u64]
+        out[6u64] = DEC_PAIRS[p3 * 2u64]
+        out[7u64] = DEC_PAIRS[p3 * 2u64 + 1u64]
+        return
+    }
+    if digits == 7u8 {
+        let v: u32 = code % 10_000_000u32
+        let d0: u32 = v / 1_000_000u32
+        let r6: u32 = v - d0 * 1_000_000u32
+        let p0: u64 = (r6 / 10_000u32).to_u64()
+        let rem: u32 = r6 - p0.to_u32() * 10_000u32
+        let p1: u64 = (rem / 100u32).to_u64()
+        let p2: u64 = (rem - p1.to_u32() * 100u32).to_u64()
+        out[0u64] = (48u32 + d0).to_u8()
+        out[1u64] = DEC_PAIRS[p0 * 2u64]
+        out[2u64] = DEC_PAIRS[p0 * 2u64 + 1u64]
+        out[3u64] = DEC_PAIRS[p1 * 2u64]
+        out[4u64] = DEC_PAIRS[p1 * 2u64 + 1u64]
+        out[5u64] = DEC_PAIRS[p2 * 2u64]
+        out[6u64] = DEC_PAIRS[p2 * 2u64 + 1u64]
+        return
+    }
     let d: u64 = digits.to_u64()
     let v: u32 = code % POW10[d]
     let i: u64 = d
     while i > 0u64 {
         i -= 1u64
-        out[i] = (48u32 + (v % 10u32)).to_u8()
-        v = v / 10u32
+        let q: u32 = v / 10u32
+        out[i] = (48u32 + (v - q * 10u32)).to_u8()
+        v = q
     }
+}
+
+/// Formats `code` (raw 31-bit or already reduced) directly into an inline SSO `str` (0 heap allocs).
+@inline
+priv fn format_otp_digits_unchecked_str(code: u32, digits: u8) -> str
+    requires digits >= 1u8 && digits <= 9u8
+{
+    if digits <= 8u8 {
+        let buf: [u8; 8] = [0u8; 8]
+        write_otp_digits_unchecked(code, digits, mut buf)
+        let out: str = std.bytes.to_str_ascii(buf[0u64..digits.to_u64()]) ?? ""
+        std.mem.volatile_zero(mut buf)
+        return out
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    write_otp_digits_unchecked(code, digits, mut buf)
+    let out: str = std.bytes.to_str_ascii(buf[0u64..digits.to_u64()]) ?? ""
+    std.mem.volatile_zero(mut buf)
+    out
 }
 
 /// Formats `code` as exactly `digits` zero-padded ASCII decimal bytes into `out[0..digits]`
@@ -192,14 +354,10 @@ pub fn format_otp_digits_into(code: u32, digits: u8, mut out: [u8]) -> u64 fails
 
 /// Formats `code` as a zero-padded `digits`-character decimal string (e.g. `"076417"`).
 pub fn format_otp_digits(code: u32, digits: u8) -> str fails { OtpError } {
-    let buf: [u8; 16] = [0u8; 16]
-    let n: u64 = format_otp_digits_into(code, digits, mut buf)?
-    let out: str = ""
-    for i: u64 in 0u64..n {
-        std.text.push_byte(mut out, buf[i] & 127u8)
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
     }
-    std.mem.volatile_zero(mut buf)
-    out
+    format_otp_digits_unchecked_str(code, digits)
 }
 
 /// Parses an exact `digits`-character ASCII decimal OTP string into its numeric `u32` value.
@@ -225,14 +383,23 @@ pub fn parse_otp_digits(token: str, digits: u8) -> Option<u32> {
 
 /// Computes a zero-padded RFC 4226 HOTP string (`digits` in `1..=9`, standard `6..=8`).
 pub fn hotp_str(secret: [u8], counter: u64, digits: u8, alg: Algorithm) -> str fails { OtpError } {
-    let code: u32 = hotp_u32_zero_alloc(secret, counter, digits, alg)?
-    format_otp_digits(code, digits)?
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
+    }
+    let code31: u32 = hotp_truncate_zero_alloc(secret, counter, alg)
+    format_otp_digits_unchecked_str(code31, digits)
 }
 
 /// Computes a zero-padded RFC 6238 TOTP string at `unix_time` for interval `step`.
 pub fn totp_str(secret: [u8], unix_time: u64, step: u64, digits: u8, alg: Algorithm) -> str fails { OtpError } {
-    let code: u32 = totp_u32_zero_alloc(secret, unix_time, step, digits, alg)?
-    format_otp_digits(code, digits)?
+    if step == 0u64 {
+        fail .InvalidStepZero
+    }
+    if digits < 1u8 || digits > 9u8 {
+        fail .InvalidDigits { digits }
+    }
+    let code31: u32 = hotp_truncate_zero_alloc(secret, unix_time / step, alg)
+    format_otp_digits_unchecked_str(code31, digits)
 }
 
 /// Branchless constant-time byte slice equality returning `1u64` if equal and `0u64` otherwise.
@@ -262,14 +429,10 @@ priv fn validate_any_digits(digits: u8) fails { OtpError } {
 }
 
 /// Checks whether `s` contains the forbidden `:` label separator.
+@inline
 priv fn contains_colon(s: str) -> bool {
     let raw: [u8] = s
-    for b: u8 in raw {
-        if b == 58u8 {
-            return true
-        }
-    }
-    false
+    std.bytes.find_byte(raw, 0u64, raw.len(), 58u8) < raw.len()
 }
 
 /// RFC 4226 HMAC-Based One-Time Password (HOTP) generator and verifier.
@@ -289,6 +452,7 @@ pub struct Hotp {
 pub fn Hotp.new(move secret: Secret, digits: u8, algorithm: Algorithm, counter: u64) -> Hotp fails { OtpError } {
     validate_rfc_digits(digits)?
     secret.validate_min_bits(MIN_SECRET_BYTES_RFC * 8u64)?
+    secret_precompute_hmac(mut secret, algorithm)
     Hotp { secret, digits, algorithm, counter }
 }
 
@@ -296,6 +460,7 @@ pub fn Hotp.new(move secret: Secret, digits: u8, algorithm: Algorithm, counter: 
 /// (still enforces `digits` in `1..=9`). Useful for legacy tokens or custom test vectors.
 pub fn Hotp.new_unchecked(move secret: Secret, digits: u8, algorithm: Algorithm, counter: u64) -> Hotp fails { OtpError } {
     validate_any_digits(digits)?
+    secret_precompute_hmac(mut secret, algorithm)
     Hotp { secret, digits, algorithm, counter }
 }
 
@@ -306,22 +471,29 @@ pub fn Hotp.default_with_secret(move secret: Secret) -> Hotp fails { OtpError } 
 
 /// Generates the numeric HOTP code at `counter`.
 pub fn Hotp.generate_u32(h: Hotp, counter: u64) -> u32 fails { OtpError } {
-    hotp_u32_zero_alloc(h.secret.as_bytes(), counter, h.digits, h.algorithm)?
+    if h.digits < 1u8 || h.digits > 9u8 {
+        fail .InvalidDigits { digits: h.digits }
+    }
+    hotp_truncate_secret(h.secret, counter, h.algorithm) % POW10[h.digits.to_u64()]
 }
 
 /// Generates the zero-padded HOTP string at `counter`.
 pub fn Hotp.generate(h: Hotp, counter: u64) -> str fails { OtpError } {
-    hotp_str(h.secret.as_bytes(), counter, h.digits, h.algorithm)?
+    if h.digits < 1u8 || h.digits > 9u8 {
+        fail .InvalidDigits { digits: h.digits }
+    }
+    let code31: u32 = hotp_truncate_secret(h.secret, counter, h.algorithm)
+    format_otp_digits_unchecked_str(code31, h.digits)
 }
 
 /// Generates the zero-padded HOTP string for `h.counter`.
 pub fn Hotp.generate_current(h: Hotp) -> str fails { OtpError } {
-    hotp_str(h.secret.as_bytes(), h.counter, h.digits, h.algorithm)?
+    h.generate(h.counter)?
 }
 
 /// Generates the HOTP string for `h.counter` and increments `h.counter` by 1.
 pub fn Hotp.next(mut h: Hotp) -> str fails { OtpError } {
-    let code: str = hotp_str(h.secret.as_bytes(), h.counter, h.digits, h.algorithm)?
+    let code: str = h.generate(h.counter)?
     if h.counter < std.u64.MAX {
         h.counter += 1u64
     }
@@ -346,12 +518,10 @@ pub fn Hotp.verify(h: Hotp, token: str, counter: u64, look_ahead: u64) -> Option
     let exp_buf: [u8; 16] = [0u8; 16]
     let found: u64 = 0u64.black_box()
     let matched_counter: u64 = 0u64
-    let secret_bytes: [u8] = h.secret.as_bytes()
-    let pow: u32 = POW10[d]
 
     for off: u64 in 0u64..=max_off {
         let c: u64 = counter + off
-        let code: u32 = hotp_truncate_zero_alloc(secret_bytes, c, h.algorithm) % pow
+        let code: u32 = hotp_truncate_secret(h.secret, c, h.algorithm)
         write_otp_digits_unchecked(code, h.digits, mut exp_buf)
         let eq_bit: u64 = ct_eq_bytes_bit(tok_bytes, exp_buf[0u64..d])
         let first: u64 = eq_bit & (1u64 ^ found)
@@ -428,6 +598,7 @@ pub fn Totp.new(
     if !account_name.is_empty() && contains_colon(account_name) {
         fail .InvalidAccountName
     }
+    secret_precompute_hmac(mut secret, algorithm)
     Totp { algorithm, digits, skew, step, secret, issuer, account_name }
 }
 
@@ -446,6 +617,7 @@ pub fn Totp.new_unchecked(
     if step == 0u64 {
         fail .InvalidStepZero
     }
+    secret_precompute_hmac(mut secret, algorithm)
     Totp { algorithm, digits, skew, step, secret, issuer, account_name }
 }
 
@@ -481,12 +653,25 @@ pub fn Totp.ttl_at(t: Totp, unix_time: u64) -> u64 fails { OtpError } {
 
 /// Generates the numeric TOTP code (`0..10^digits`) at `unix_time`.
 pub fn Totp.generate_u32_at(t: Totp, unix_time: u64) -> u32 fails { OtpError } {
-    totp_u32_zero_alloc(t.secret.as_bytes(), unix_time, t.step, t.digits, t.algorithm)?
+    if t.step == 0u64 {
+        fail .InvalidStepZero
+    }
+    if t.digits < 1u8 || t.digits > 9u8 {
+        fail .InvalidDigits { digits: t.digits }
+    }
+    hotp_truncate_secret(t.secret, unix_time / t.step, t.algorithm) % POW10[t.digits.to_u64()]
 }
 
 /// Generates the zero-padded TOTP string at `unix_time`.
 pub fn Totp.generate_at(t: Totp, unix_time: u64) -> str fails { OtpError } {
-    totp_str(t.secret.as_bytes(), unix_time, t.step, t.digits, t.algorithm)?
+    if t.step == 0u64 {
+        fail .InvalidStepZero
+    }
+    if t.digits < 1u8 || t.digits > 9u8 {
+        fail .InvalidDigits { digits: t.digits }
+    }
+    let code31: u32 = hotp_truncate_secret(t.secret, unix_time / t.step, t.algorithm)
+    format_otp_digits_unchecked_str(code31, t.digits)
 }
 
 /// Internal constant-time verification scanning the full window `[origin - skew ..= origin + skew]`
@@ -509,12 +694,10 @@ priv fn totp_verify_window_counter(t: Totp, token: str, unix_time: u64) -> Optio
     let exp_buf: [u8; 16] = [0u8; 16]
     let found: u64 = 0u64.black_box()
     let matched_step: u64 = 0u64
-    let secret_bytes: [u8] = t.secret.as_bytes()
-    let pow: u32 = POW10[d]
 
     for off: u64 in 0u64..=span {
         let s: u64 = start + off
-        let code: u32 = hotp_truncate_zero_alloc(secret_bytes, s, t.algorithm) % pow
+        let code: u32 = hotp_truncate_secret(t.secret, s, t.algorithm)
         write_otp_digits_unchecked(code, t.digits, mut exp_buf)
         let eq_bit: u64 = ct_eq_bytes_bit(tok_bytes, exp_buf[0u64..d])
         let first: u64 = eq_bit & (1u64 ^ found)

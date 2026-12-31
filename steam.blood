@@ -52,10 +52,7 @@ pub fn steam_generate_into(secret: [u8], unix_time: u64, mut out: [u8]) -> u64 f
 pub fn steam_generate_at(secret: [u8], unix_time: u64) -> str {
     let buf: [u8; 8] = [0u8; 8]
     write_steam_code_unchecked(secret, unix_time / STEAM_STEP, mut buf)
-    let out: str = ""
-    for i: u64 in 0u64..5u64 {
-        std.text.push_byte(mut out, buf[i] & 127u8)
-    }
+    let out: str = std.bytes.to_str_ascii(buf[0u64..5u64]) ?? ""
     std.mem.volatile_zero(mut buf)
     out
 }

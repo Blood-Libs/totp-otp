@@ -38,22 +38,25 @@ pub struct OtpAuthUri {
 }
 
 /// Parses a strict non-empty unsigned ASCII decimal integer (`0..=u64.MAX`), rejecting signs or spaces.
-priv fn parse_strict_u64(s: str, err_at: u64) -> u64 fails { OtpError } {
-    let raw: [u8] = s
-    if raw.len() == 0u64 {
+@inline
+priv fn parse_strict_u64_bytes(raw: [u8], err_at: u64) -> u64 fails { OtpError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
         fail .InvalidParameter { at: err_at }
     }
     let acc: u64 = 0u64
-    for i: u64 in 0u64..raw.len() {
+    let i: u64 = 0u64
+    while i < n {
         let b: u8 = raw[i]
         if b < 48u8 || b > 57u8 {
             fail .InvalidParameter { at: err_at + i }
         }
         let d: u64 = (b - 48u8).to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 {
+        if acc > 1_844_674_407_370_955_161u64 || (acc == 1_844_674_407_370_955_161u64 && d > 5u64) {
             fail .InvalidParameter { at: err_at + i }
         }
         acc = acc * 10u64 + d
+        i += 1u64
     }
     acc
 }
@@ -66,7 +69,13 @@ priv fn uri_percent_encode(s: str) -> str {
 }
 
 /// Percent-decodes a URI path segment (`+` stays literal `+`, strict UTF-8 & `%XX` validation).
-priv fn uri_percent_decode_path(s: str, base_off: u64) -> str fails { OtpError } {
+/// Zero-decode fast path when `%` is absent.
+@inline
+priv fn uri_percent_decode_path(s: view str, base_off: u64) -> str fails { OtpError } {
+    let raw: [u8] = s
+    if std.bytes.find_byte(raw, 0u64, raw.len(), 37u8) == raw.len() {
+        return s.to_owned()
+    }
     let out: str = ""
     std.enc.push_percent_decode(mut out, s) catch {
         std.Malformed { at } => fail .InvalidUriEncoding { at: base_off + at },
@@ -74,8 +83,16 @@ priv fn uri_percent_decode_path(s: str, base_off: u64) -> str fails { OtpError }
     out
 }
 
+/// Returns true iff `bs` contains `%` or `+` (requiring query form percent-decoding).
+@inline
+priv fn needs_query_decode(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    std.bytes.find_byte(bs, 0u64, n, 37u8) < n || std.bytes.find_byte(bs, 0u64, n, 43u8) < n
+}
+
 /// Percent-decodes a URI query key/value (`+` becomes space `' '`, `%2B` becomes `'+'`, strict UTF-8).
-priv fn uri_percent_decode_query(s: str, base_off: u64) -> str fails { OtpError } {
+@inline
+priv fn uri_percent_decode_query(s: view str, base_off: u64) -> str fails { OtpError } {
     let out: str = ""
     std.enc.push_percent_decode_form(mut out, s) catch {
         std.Malformed { at } => fail .InvalidUriEncoding { at: base_off + at },
@@ -83,37 +100,66 @@ priv fn uri_percent_decode_query(s: str, base_off: u64) -> str fails { OtpError 
     out
 }
 
-/// Splits a raw (still percent-encoded) label into `(Option<issuer_raw>, account_raw, account_rel_off)`
-/// at the first literal `:` or percent-encoded `%3A`/`%3a`.
-priv fn split_encoded_label(label: str) -> (Option<view str>, view str, u64) {
-    let raw: [u8] = label
-    let n: u64 = raw.len()
+/// Byte-slice exact equality helper (zero allocation).
+@inline(always)
+priv fn bytes_eq_exact(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
     let i: u64 = 0u64
     while i < n {
-        if raw[i] == 58u8 {
-            return (.Some(label[0u64..i]), label[i + 1u64..n], i + 1u64)
-        }
-        if raw[i] == 37u8 && i + 2u64 < n && raw[i + 1u64] == 51u8
-            && (raw[i + 2u64] == 65u8 || raw[i + 2u64] == 97u8)
-        {
-            return (.Some(label[0u64..i]), label[i + 3u64..n], i + 3u64)
+        if a[i] != b[i] {
+            return false
         }
         i += 1u64
+    }
+    true
+}
+
+/// Splits a raw (still percent-encoded) label into `(Option<issuer_raw>, account_raw, account_rel_off)`
+/// at the first literal `:` or percent-encoded `%3A`/`%3a`.
+priv fn split_encoded_label(label: view str) -> (Option<view str>, view str, u64) {
+    let raw: [u8] = label
+    let n: u64 = raw.len()
+    let colon: u64 = std.bytes.find_byte(raw, 0u64, n, 58u8)
+    let scan_end: u64 = colon
+    let p: u64 = std.bytes.find_byte(raw, 0u64, scan_end, 37u8)
+    while p + 2u64 < scan_end {
+        if raw[p + 1u64] == 51u8 && (raw[p + 2u64] == 65u8 || raw[p + 2u64] == 97u8) {
+            return (.Some(label[0u64..p]), label[p + 3u64..n], p + 3u64)
+        }
+        p = std.bytes.find_byte(raw, p + 1u64, scan_end, 37u8)
+    }
+    if colon < n {
+        return (.Some(label[0u64..colon]), label[colon + 1u64..n], colon + 1u64)
     }
     (.None, label[0u64..n], 0u64)
 }
 
 /// Finds the first occurrence of `needle` in `bytes[from..to]`, returning `to` if absent.
-@inline
+@inline(always)
 priv fn find_byte_in(bytes: [u8], from: u64, to: u64, needle: u8) -> u64 {
-    let i: u64 = from
-    while i < to {
-        if bytes[i] == needle {
-            return i
-        }
-        i += 1u64
+    std.bytes.find_byte(bytes, from, to, needle)
+}
+
+/// Identifies a known `otpauth://` query parameter key directly from bytes (`0` = unknown,
+/// `1` = secret, `2` = issuer, `3` = algorithm, `4` = digits, `5` = period, `6` = counter).
+@inline
+priv fn classify_query_key(k: [u8]) -> u8 {
+    let n: u64 = k.len()
+    if n == 6u64 {
+        let b0: u8 = k[0u64]
+        if b0 == 115u8 && bytes_eq_exact(k, "secret") { return 1u8 }
+        if b0 == 105u8 && bytes_eq_exact(k, "issuer") { return 2u8 }
+        if b0 == 100u8 && bytes_eq_exact(k, "digits") { return 4u8 }
+        if b0 == 112u8 && bytes_eq_exact(k, "period") { return 5u8 }
+    } else if n == 9u64 {
+        if k[0u64] == 97u8 && bytes_eq_exact(k, "algorithm") { return 3u8 }
+    } else if n == 7u64 {
+        if k[0u64] == 99u8 && bytes_eq_exact(k, "counter") { return 6u8 }
     }
-    to
+    0u8
 }
 
 /// Parses an `otpauth://` URI (`totp`, `hotp`, or `steam`) into a validated `OtpAuthUri`.
@@ -198,53 +244,103 @@ pub fn parse_otpauth_uri(uri: str) -> OtpAuthUri fails { OtpError } {
     let is_steam: bool = otp_type is .Steam
 
     if qmark < end {
-        let pos: u64 = qmark + 1u64
+        let q_start: u64 = qmark + 1u64
+        let query_has_esc: bool = find_byte_in(raw, q_start, end, 37u8) < end
+            || find_byte_in(raw, q_start, end, 43u8) < end
+        let pos: u64 = q_start
         while pos < end {
             let amp: u64 = find_byte_in(raw, pos, end, 38u8)
             if amp > pos {
                 let eq: u64 = find_byte_in(raw, pos, amp, 61u8)
-                let key_raw: view str = uri[pos..eq]
+                let key_bytes: [u8] = raw[pos..eq]
                 let val_start: u64 = if eq < amp { eq + 1u64 } else { amp }
-                let val_raw: view str = uri[val_start..amp]
-                let key: str = uri_percent_decode_query(key_raw, pos)?
-                let val: str = uri_percent_decode_query(val_raw, val_start)?
+                let val_bytes: [u8] = raw[val_start..amp]
 
-                if key == "secret" {
-                    let sec: Secret = Secret.from_base32(val)?
-                    secret_opt = .Some(sec)
-                } else if key == "issuer" {
-                    if contains_colon(val) {
-                        fail .InvalidIssuer
-                    }
-                    if issuer is .Some(path_iss) {
-                        if path_iss != val {
-                            fail .IssuerMismatch
+                let key_id: u8 = if query_has_esc && needs_query_decode(key_bytes) {
+                    let dk: str = uri_percent_decode_query(uri[pos..eq], pos)?
+                    let dkb: [u8] = dk
+                    classify_query_key(dkb)
+                } else {
+                    classify_query_key(key_bytes)
+                }
+
+                if query_has_esc && needs_query_decode(val_bytes) {
+                    let val: str = uri_percent_decode_query(uri[val_start..amp], val_start)?
+                    let vb: [u8] = val
+                    if key_id == 1u8 {
+                        secret_opt = .Some(secret_from_base32_bytes(vb, false, 1u64)?)
+                    } else if key_id == 2u8 {
+                        if contains_colon(val) {
+                            fail .InvalidIssuer
                         }
-                    } else {
-                        issuer = .Some(val)
+                        if issuer is .Some(path_iss) {
+                            if path_iss != val {
+                                fail .IssuerMismatch
+                            }
+                        } else {
+                            issuer = .Some(val)
+                        }
+                    } else if key_id == 3u8 {
+                        if eq_ascii_ignore_case(vb, "steam") {
+                            is_steam = true
+                            algorithm = .Sha1
+                        } else {
+                            algorithm = parse_algorithm_bytes(vb)?
+                        }
+                    } else if key_id == 4u8 {
+                        let d_u64: u64 = parse_strict_u64_bytes(vb, val_start)?
+                        if d_u64 > 255u64 {
+                            fail .InvalidDigits { digits: 255u8 }
+                        }
+                        digits_opt = .Some(d_u64.to_u8())
+                    } else if key_id == 5u8 {
+                        let p: u64 = parse_strict_u64_bytes(vb, val_start)?
+                        if p == 0u64 {
+                            fail .InvalidStepZero
+                        }
+                        period_opt = .Some(p)
+                    } else if key_id == 6u8 {
+                        let c: u64 = parse_strict_u64_bytes(vb, val_start)?
+                        counter_opt = .Some(c)
                     }
-                } else if key == "algorithm" {
-                    if eq_ascii_ignore_case(val, "steam") {
-                        is_steam = true
-                        algorithm = .Sha1
-                    } else {
-                        algorithm = Algorithm.from_str(val)?
+                } else {
+                    if key_id == 1u8 {
+                        secret_opt = .Some(secret_from_base32_bytes(val_bytes, false, 1u64)?)
+                    } else if key_id == 2u8 {
+                        if std.bytes.find_byte(val_bytes, 0u64, val_bytes.len(), 58u8) < val_bytes.len() {
+                            fail .InvalidIssuer
+                        }
+                        if issuer is .Some(path_iss) {
+                            let pb: [u8] = path_iss
+                            if !bytes_eq_exact(pb, val_bytes) {
+                                fail .IssuerMismatch
+                            }
+                        } else {
+                            issuer = .Some(uri[val_start..amp].clone())
+                        }
+                    } else if key_id == 3u8 {
+                        if eq_ascii_ignore_case(val_bytes, "steam") {
+                            is_steam = true
+                            algorithm = .Sha1
+                        } else {
+                            algorithm = parse_algorithm_bytes(val_bytes)?
+                        }
+                    } else if key_id == 4u8 {
+                        let d_u64: u64 = parse_strict_u64_bytes(val_bytes, val_start)?
+                        if d_u64 > 255u64 {
+                            fail .InvalidDigits { digits: 255u8 }
+                        }
+                        digits_opt = .Some(d_u64.to_u8())
+                    } else if key_id == 5u8 {
+                        let p: u64 = parse_strict_u64_bytes(val_bytes, val_start)?
+                        if p == 0u64 {
+                            fail .InvalidStepZero
+                        }
+                        period_opt = .Some(p)
+                    } else if key_id == 6u8 {
+                        let c: u64 = parse_strict_u64_bytes(val_bytes, val_start)?
+                        counter_opt = .Some(c)
                     }
-                } else if key == "digits" {
-                    let d_u64: u64 = parse_strict_u64(val, val_start)?
-                    if d_u64 > 255u64 {
-                        fail .InvalidDigits { digits: 255u8 }
-                    }
-                    digits_opt = .Some(d_u64.to_u8())
-                } else if key == "period" {
-                    let p: u64 = parse_strict_u64(val, val_start)?
-                    if p == 0u64 {
-                        fail .InvalidStepZero
-                    }
-                    period_opt = .Some(p)
-                } else if key == "counter" {
-                    let c: u64 = parse_strict_u64(val, val_start)?
-                    counter_opt = .Some(c)
                 }
             }
             pos = if amp < end { amp + 1u64 } else { end }
@@ -425,15 +521,18 @@ pub fn Totp.from_otpauth_uri(uri: str) -> Totp fails { OtpError } {
     if !(parsed.otp_type is .Totp) {
         fail .InvalidUriHost
     }
-    Totp.new(
-        parsed.algorithm,
-        parsed.digits,
-        1u16,
-        parsed.period ?? 30u64,
-        move parsed.secret,
-        move parsed.issuer,
-        move parsed.account_name,
-    )?
+    let secret: Secret = move parsed.secret
+    secret.validate_min_bits(MIN_SECRET_BYTES_RFC * 8u64)?
+    secret_precompute_hmac(mut secret, parsed.algorithm)
+    Totp {
+        algorithm: parsed.algorithm,
+        digits: parsed.digits,
+        skew: 1u16,
+        step: parsed.period ?? 30u64,
+        secret,
+        issuer: move parsed.issuer,
+        account_name: move parsed.account_name,
+    }
 }
 
 /// Parses a `Totp` from an `otpauth://totp/...` URI without enforcing the 128-bit secret length floor.
@@ -442,15 +541,17 @@ pub fn Totp.from_otpauth_uri_unchecked(uri: str) -> Totp fails { OtpError } {
     if !(parsed.otp_type is .Totp) {
         fail .InvalidUriHost
     }
-    Totp.new_unchecked(
-        parsed.algorithm,
-        parsed.digits,
-        1u16,
-        parsed.period ?? 30u64,
-        move parsed.secret,
-        move parsed.issuer,
-        move parsed.account_name,
-    )?
+    let secret: Secret = move parsed.secret
+    secret_precompute_hmac(mut secret, parsed.algorithm)
+    Totp {
+        algorithm: parsed.algorithm,
+        digits: parsed.digits,
+        skew: 1u16,
+        step: parsed.period ?? 30u64,
+        secret,
+        issuer: move parsed.issuer,
+        account_name: move parsed.account_name,
+    }
 }
 
 /// Converts an `Hotp` configuration into an `OtpAuthUri` with the supplied issuer and account name.
